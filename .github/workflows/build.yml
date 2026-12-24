@@ -1,0 +1,36 @@
+# Runs in the public repository. It tests the code and builds it without a signature, so that everybody can see that it builds.
+# The files of a release are not made here. A person makes them with scripts/release.sh.
+name: Build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            build: bash scripts/build.sh linux-x64 linux-arm64
+          - os: macos-15 # Apple silicon
+            build: bash macos/build.sh --ad-hoc dist
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.3'
+      - run: bun install --frozen-lockfile
+      - run: bunx tsc --noEmit
+      - run: bun test
+      - if: runner.os == 'macOS'
+        run: swift test --package-path runner-personal
+      - run: ${{ matrix.build }}

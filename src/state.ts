@@ -1,0 +1,205 @@
+// The files in ~/.vindu. Commands write config, tokens and secrets. Only the service writes run.json. So two processes
+// never write the same file. Of an item, in items/, a command writes the files and the service only deletes them. On a Mac, runner-personal reads config and tokens and writes personal.json. Other programs of the same user can read and change these files.
+import { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { RUNNER_VERSION, type ItemKind, type ItemReport, type NextRequest, type SourceState } from "./protocol";
+import { SHIPPED } from "./sandbox";
+import type { Source } from "./sources";
+
+export const DEFAULT_SERVER = "https://www.vindu.day";
+const LOG_BYTES = 1024 * 1024;
+
+/** `onSeq` is the Unix second when the source was turned on, and at least one more than before. */
+export type SourceSettings = { on: boolean; onSeq: number; content: boolean; options?: unknown };
+export type Config = {
+  server: string;
+  device?: { id: string; name: string; email: string };
+  sources: Record<string, SourceSettings>;
+};
+/** `deep` is for the second program on a Mac, from M4. */
+export type Tokens = { main: string; deep?: string };
+export type Secrets = Record<string, string>;
+
+/**
+ * What the owner said about one item of the board. Its bytes lie beside it, and `sha256` is the hash that he approved.
+ * `removed`: he took it back, and the server may not know it yet. `approvedAt` is the Unix second, always later than for the last item of this name.
+ */
+export type ItemRecord = { id: string; kind: ItemKind; name: string; sha256: string; approvedAt: number; state: "approved" | "removed" };
+
+/** What the service knows about one source, or about one collector under the first part of its keys. */
+export type SourceRun = {
+  /** The start of the last run, good or bad. */
+  lastRun?: number;
+  /** `now` of the last run that worked. */
+  lastOk?: number;
+  state?: SourceState;
+  reason?: string;
+  /** What the server refused in the last push. */
+  refused?: string;
+  /** The server refuses this source until onSeq is higher than this. */
+  blockedSeq?: number;
+  memory?: unknown;
+};
+export type RunState = {
+  pid?: number;
+  /** The device that the rest is about. */
+  device?: string;
+  /** The server does not know this device any more. */
+  removed?: boolean;
+  lastContact?: number;
+  lastError?: { at: number; text: string };
+  /** When this machine last said on its screen which personal sources are on, or when the first of them was seen. */
+  noticeAt?: number;
+  /** The self-test of the sandbox at the last start: `problem` says why items are off. Missing until it is over. */
+  sandbox?: { problem?: string };
+  sources: Record<string, SourceRun>;
+};
+
+/** What the second program on a Mac, runner-personal, says about its last run of one source. It never holds data. */
+export type PersonalRun = { onSeq: number; at: number; lastOk?: number; state: string; refused?: string; blocked?: boolean };
+
+export class State {
+  constructor(readonly dir = join(homedir(), ".vindu")) {}
+
+  config = (): Config => this.read("config.json") ?? { server: DEFAULT_SERVER, sources: {} };
+  tokens = (): Tokens | undefined => this.read("tokens.json");
+  secrets = (): Secrets => this.read("secrets.json") ?? {};
+  /** The service makes this file again, so a damaged one counts as none. */
+  run = (): RunState => {
+    try {
+      return this.read("run.json") ?? { sources: {} };
+    } catch {
+      return { sources: {} };
+    }
+  };
+
+  /** Written by runner-personal, by source. Damaged or missing counts as none. */
+  personal = (): Record<string, PersonalRun | undefined> => {
+    try {
+      return this.read("personal.json")?.sources ?? {};
+    } catch {
+      return {};
+    }
+  };
+
+  writeConfig = (config: Config) => this.write("config.json", config);
+  writeTokens = (tokens: Tokens) => this.write("tokens.json", tokens);
+  writeSecrets = (secrets: Secrets) => this.write("secrets.json", secrets);
+
+  /** Damaged ones are left out. The board still knows them, so "vindu approve" asks about them again. */
+  itemRecords(): ItemRecord[] {
+    const dir = join(this.dir, "items");
+    const names = existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")).sort() : [];
+    return names.flatMap((name) => {
+      try {
+        const record: ItemRecord = this.read(`items/${name}`);
+        return `${record.id}.json` === name && (record.state === "approved" || record.state === "removed") ? record : [];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  itemCopy = (id: string): Buffer | undefined => {
+    try {
+      return readFileSync(join(this.dir, `items/${id}.txt`));
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** Without a copy, one that is there is deleted. */
+  writeItem(record: ItemRecord, copy?: Buffer) {
+    if (copy) this.writeBytes(`items/${record.id}.txt`, copy);
+    this.write(`items/${record.id}.json`, record);
+    if (!copy) rmSync(join(this.dir, `items/${record.id}.txt`), { force: true });
+  }
+
+  forgetItem(id: string) {
+    for (const end of ["json", "txt"]) rmSync(join(this.dir, `items/${id}.${end}`), { force: true });
+  }
+
+  /** Does nothing after "vindu uninstall" took the folder away. */
+  writeRun(run: RunState) {
+    if (existsSync(join(this.dir, "config.json"))) this.write("run.json", run);
+  }
+
+  /** One line for the local log. Never a token, a key, a value, a label or a document. After an action also what it printed. */
+  log = (text: string) => {
+    const dir = join(this.dir, "log");
+    const file = join(dir, "vindu.log");
+    if (!existsSync(this.dir)) return;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (existsSync(file) && statSync(file).size > LOG_BYTES) renameSync(file, `${file}.old`);
+    appendFileSync(file, `${new Date().toISOString()} ${text}\n`, { mode: 0o600 });
+  };
+
+  remove() {
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+
+  private read(name: string) {
+    const file = join(this.dir, name);
+    let text;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch (error: any) {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`${file} is damaged`); // the parser's own message would quote the file
+    }
+  }
+
+  private write = (name: string, value: unknown) => this.writeBytes(name, JSON.stringify(value, null, 2));
+
+  // Written under another name and then renamed, so a crash cannot leave half a file.
+  private writeBytes(name: string, bytes: string | Buffer) {
+    const file = join(this.dir, name);
+    for (const dir of [this.dir, dirname(file)]) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+    }
+    const part = `${file}.${process.pid}`;
+    rmSync(part, { force: true });
+    const fd = openSync(part, "wx", 0o600);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(part, file);
+  }
+}
+
+/** Items of some kind may run here. Which kind may not, each item says itself. */
+const isSandboxOk = ({ sandbox }: RunState) => !!sandbox && !sandbox.problem && Object.values(SHIPPED[process.platform as keyof typeof SHIPPED] ?? {}).includes(true);
+
+/** The body of runner/next. */
+export function report(config: Config, run: RunState, sources: Source[], items: ItemReport[]): NextRequest {
+  const names = new Set([...sources.map((s) => s.name), ...Object.keys(config.sources)]);
+  return {
+    runnerVersion: RUNNER_VERSION,
+    sandboxOk: isSandboxOk(run),
+    items: items.map(({ id, name, sha256, state }) => ({ id, name, sha256, state })),
+    sources: [...names].map((name) => {
+      const { on, onSeq, content } = config.sources[name] ?? { on: false, onSeq: 0, content: false };
+      return { name, state: on ? stateOf(name, config, run, sources) : "off", content, onSeq };
+    }),
+  };
+}
+
+/** The state of a source that is turned on here. A deleted source counts as off: it is, until it is turned on again. */
+function stateOf(name: string, config: Config, run: RunState, sources: Source[]): SourceState {
+  if (!sources.some((s) => s.name === name)) return "unavailable";
+  if (isBlocked(name, config, run)) return "off";
+  return run.sources[name]?.state ?? "on";
+}
+
+/** The source was deleted on the board, and nobody turned it on here since. */
+export const isBlocked = (name: string, config: Config, run: RunState) => (run.sources[name]?.blockedSeq ?? -1) >= (config.sources[name]?.onSeq ?? 0);

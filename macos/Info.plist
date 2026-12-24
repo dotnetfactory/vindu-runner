@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- build.sh adds the two version keys. No text for a file permission belongs here: whatever this program starts would get the same access. -->
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>day.vindu.runner</string>
+<key>CFBundleName</key><string>VinduRunner</string>
+<key>CFBundleDisplayName</key><string>Vindu Runner</string>
+<key>CFBundleExecutable</key><string>vindu</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>LSUIElement</key><true/>
+</dict></plist>

@@ -1,0 +1,12 @@
+# Written by "vindu service on". "vindu uninstall" removes it.
+[Unit]
+Description=vindu runner
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/vindu run
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
