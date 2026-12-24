@@ -1,5 +1,7 @@
 # Vindu Personal
 
+Not in version 0.1.0: the code is here to read, but no release has it yet.
+
 The part of vindu that reads Mail, Messages, Safari and app usage on a Mac. All four are off until you type `vindu source on <name>`.
 
 It is a program of its own, because macOS gives a program's folders to everything that program starts. The vindu runner starts other programs, such as `git` and your scripts. This one starts nothing, takes no command and shows no window. macOS starts it every 15 minutes. It reads what is on, sends it to your board and ends. It sends to `https://www.vindu.day` only: that address is in the signed program, not in a setting.

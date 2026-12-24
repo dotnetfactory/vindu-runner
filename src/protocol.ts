@@ -28,6 +28,8 @@ export const LIMITS = {
   // runner/next
   nextBytes: 64 * 1024,
   longPollSec: 25,
+  /** After a 402 the runner asks again so often. The board tells whoever just paid that a machine is back within this time. */
+  unpaidWaitSec: 5 * 60,
 
   // From M3
   /** So long after the click an action can start. */

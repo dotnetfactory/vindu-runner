@@ -26,7 +26,7 @@ function setup(...items: ReturnType<typeof item>[]) {
   const listener = server.listen();
   cleanUp.push(() => listener.stop(true));
   const state = new State(join(home, ".vindu"));
-  state.writeTokens({ main: FAKE.main });
+  state.writeTokens({ device: FAKE.deviceId, main: FAKE.main });
   state.writeConfig({ server: listener.url.origin, device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: {} });
   const env = (more: object) => ({ PATH: process.env.PATH, HOME: home, ...more });
 

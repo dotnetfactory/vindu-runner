@@ -60,7 +60,7 @@ function machine({ sources = [counter("machine")] as Source[], paired = true, ra
     return response;
   };
   const pair = (id = FAKE.deviceId) => {
-    state.writeTokens({ main: FAKE.main });
+    state.writeTokens({ device: id, main: FAKE.main });
     state.writeConfig({ ...state.config(), device: { id, name: FAKE.name, email: FAKE.email } });
   };
   const set = (name: string, change: object) => {
@@ -102,6 +102,18 @@ describe("from pairing to the board", () => {
     expect(m.points()).toHaveLength(1);
     expect(m.points()[0].ts % 60).toBe(0);
     expect(m.server.requests.every((r) => r.token === FAKE.main)).toBe(true);
+  });
+
+  // "vindu pair" writes tokens.json and then config.json, and can stop between them
+  test("a new token never goes out under the settings of the pairing before", async () => {
+    const m = machine();
+    m.state.writeTokens({ device: "device-2", main: "vdd_of-another-server" });
+    m.start();
+    await m.clock.advance(HOUR);
+    expect(m.server.requests).toEqual([]);
+    m.pair("device-2"); // typed again, now to its end
+    await m.clock.advance(5 * SEC);
+    expect(m.points()).toHaveLength(1);
   });
 
   test("one point a minute, no minute skipped", async () => {
@@ -502,24 +514,33 @@ describe("answers of the server", () => {
     expect(m.server.to("/runner/next").some((r) => r.body.sources[0].onSeq === 7)).toBe(true);
   });
 
-  test("402: again every hour, and nothing collected meanwhile is lost", async () => {
+  test("402: again every 5 minutes, and nothing collected meanwhile is lost", async () => {
     const m = machine();
     m.server.reply("/push", 402);
     m.server.reply("/runner/next", 402);
     m.start();
     await m.clock.advance(2 * HOUR + MIN);
-    for (const path of ["/push", "/runner/next"]) expect(gaps(m.server.to(path))).toEqual([3600, 3600]);
+    for (const path of ["/push", "/runner/next"]) expect(gaps(m.server.to(path))).toEqual(Array(24).fill(300));
     expect(m.state.run().lastError!.text).toContain("subscription");
+    // The owner pays. The board says that the machine is back within this time (LIMITS.unpaidWaitSec)
     m.server.recover();
-    await m.clock.advance(HOUR);
+    const paidAt = m.server.to("/runner/next").length;
+    await m.clock.advance(5 * MIN);
+    expect(m.server.to("/runner/next").length).toBeGreaterThan(paidAt);
     const sent = new Set(m.points().map((p) => p.ts));
-    expect(sent.size).toBeGreaterThanOrEqual(181);
+    expect(sent.size).toBeGreaterThanOrEqual(126);
   });
 
   for (const [name, break_] of [
     ["429", (m) => m.server.reply("/push", 429)],
     ["500", (m) => m.server.reply("/push", 500)],
     ["503", (m) => m.server.reply("/push", 503)],
+    ["404 of a proxy", (m) => m.server.reply("/push", 404, "<html>")],
+    ["404 of our site", (m) => m.server.reply("/push", 404, { error: "x", code: "not_found" })],
+    ["401 of a proxy", (m) => ["/push", "/runner/next"].forEach((path) => m.server.reply(path, 401, "<html>"))],
+    ["401 with a code that is not ours", (m) => m.server.reply("/push", 401, { error: "x", code: "unauthorized" })],
+    ["403", (m) => m.server.reply("/push", 403, { error: "x", code: "not_allowed" })],
+    ["400 without our code", (m) => m.server.reply("/push", 400, "Bad Request")],
     ["a redirect", (m) => m.server.reply("/push", 301, undefined, Infinity, { location: "https://example.com/" })],
     ["a page that is not ours", (m) => m.server.reply("/push", 200, "<html>")],
   ] as [string, (m: ReturnType<typeof machine>) => void][]) {
@@ -586,7 +607,7 @@ describe("answers of the server", () => {
     expect(m.points()[1]).toEqual(m.points()[0]);
   });
 
-  test("other 4xx on a push: that batch is dropped, the reason is in the log, the next one goes", async () => {
+  test("a push that our server calls wrong: that batch is dropped, the reason is in the log, the next one goes", async () => {
     const m = machine();
     m.server.reply("/push", 400, { error: "x", code: "bad_request" }, 1);
     m.start();

@@ -31,7 +31,7 @@ function machine(sources: Source[], on: string[], { seen = "seen" as Awaited<Ret
     state.writeConfig(config);
   };
   const pair = (id: string) => {
-    state.writeTokens({ main: FAKE.main });
+    state.writeTokens({ device: id, main: FAKE.main });
     state.writeConfig({ ...state.config(), device: { id, name: FAKE.name, email: FAKE.email } });
   };
   for (const name of on) set(name, {});
@@ -188,7 +188,7 @@ test("the commands: the password stays while the other source needs it, and stat
   expect((await vindu("source remove calendar")).text).toBe("calendar is off.\n");
   expect(state.secrets()).toEqual({});
 
-  state.writeTokens({ main: FAKE.main });
+  state.writeTokens({ device: "1", main: FAKE.main });
   state.writeConfig({ ...config, device: { id: "1", name: "studio", email: "owner@example.com" } });
   const { text } = await vindu("status");
   expect(text).toContain("Personal data that is sent: calendar, with text; unread.");

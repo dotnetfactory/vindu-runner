@@ -58,7 +58,7 @@ The runner calls only `www.vindu.day`, and the provider of a source you turned o
 
 The keys of your services stay on your machine. The runner sends a key only to its own provider.
 
-With no connection the runner keeps up to six hours of numbers and sends them later. While the machine sleeps, nothing is counted, so your history has a gap there.
+With no connection the runner keeps up to six hours of numbers in memory and sends them later. When it is updated or the machine restarts before that, those numbers are lost. While the machine sleeps, nothing is counted, so your history has a gap there.
 
 Settings, keys and a small log are in `~/.vindu`. Only your account and an administrator can open these files.
 

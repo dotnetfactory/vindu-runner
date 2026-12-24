@@ -20,6 +20,7 @@ case "$1" in
   --version) [ -z "$BROKEN" ] || exit 1; echo 9.9.9 ;;
   service) mkdir -p "$HOME/.config/systemd/user"; echo unit > "$HOME/.config/systemd/user/vindu.service"; [ -z "$NO_START" ] ;;
   source) case "$4" in */gone) exit 1 ;; esac ;;
+  status) [ -e "$HOME/.vindu/tokens.json" ] && echo "Machine:       studio, on the board of a@example.com" || echo "This machine is not connected to a board. Type \`vindu pair\`." ;;
   pair) echo "CODE-1234"; [ -z "$NO_PAIR" ] ;;
 esac
 `;
@@ -33,7 +34,8 @@ function setup(system = "Linux", processor = "aarch64") {
 
   fake("uname", `[ "$1" = -m ] && echo ${processor} || echo ${system}`);
   fake("sysctl", `echo ${processor === "arm64" ? 1 : 0}`);
-  fake("systemctl", `echo "systemctl $*" >> "$LOG"; [ -z "$NO_SYSTEMD" ]`);
+  fake("systemctl", `[ "$2" != show ] || { echo 7; exit; }; echo "systemctl $*" >> "$LOG"; [ -z "$NO_SYSTEMD" ]`);
+  fake("sleep", `case $1 in 0*) exec /bin/sleep "$1" ;; esac`); // not the seconds that the installer waits
   fake("loginctl", `echo "loginctl $*" >> "$LOG"\ncase "$1" in show-user) echo "\${LINGER:-no}" ;; *) [ -z "$NO_LINGER" ] ;; esac`);
   fake("sudo", `echo "sudo $*" >> "$LOG"`);
   fake("curl", `for last; do :; done; echo "curl $last" >> "$LOG"; echo "$*" >> "${root}/curl-options"\nwhile [ "$1" != -o ]; do shift; done; cp "${release}/\${last##*/}" "$2"`);
@@ -52,6 +54,12 @@ function setup(system = "Linux", processor = "aarch64") {
     root, home, release, apps, program, put,
     unit: join(home, ".config/systemd/user/vindu.service"),
     log: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []),
+    /** The checksum is of the file that the installer copies, so the real runner is behind it. */
+    useRealRunner() {
+      const text = `#!/bin/sh\n[ "$1" = service ] || exec '${process.execPath}' '${join(import.meta.dir, "../../src/cli.ts")}' "$@"\n`;
+      put(join(release, "vindu-linux-arm64"), text);
+      writeFileSync(join(release, "SHA256SUMS"), `${sum(text)}  vindu-linux-arm64\n`);
+    },
     /** Through a pipe, as in "curl ... | sh". */
     async install(args: string[] = ["--from", release, "--apps", apps], env: Record<string, string> = {}, script = SCRIPT) {
       const child = Bun.spawn(["sh", "-s", "--", ...args], {
@@ -183,7 +191,7 @@ describe("Linux", () => {
     const { code, out } = await install();
     expect(code).toBe(0);
     expect(readFileSync(program, "utf8")).toBe(PROGRAM);
-    expect(log().filter((line) => !line.includes("show-environment"))).toEqual(["vindu --version", "vindu service on", `loginctl show-user ${userInfo().username} -p Linger --value`, "loginctl --no-ask-password enable-linger", "vindu --version", "vindu pair"]);
+    expect(log().filter((line) => !line.includes("show-environment"))).toEqual(["vindu --version", "vindu service on", `loginctl show-user ${userInfo().username} -p Linger --value`, "loginctl --no-ask-password enable-linger", "vindu --version", "vindu status", "vindu pair"]);
     expect(out.indexOf("~/.local/bin/vindu pair")).toBeLessThan(out.indexOf("CODE-1234"));
     expect(out).toContain('export PATH="$HOME/.local/bin:$PATH"');
     expect(out).not.toContain("sudo");
@@ -249,7 +257,7 @@ describe("Linux", () => {
     untouched();
   });
 
-  test("when the service does not start, a new installation is taken back and an old one stays", async () => {
+  test("when the service does not start, a new installation is taken back and an old one runs again", async () => {
     const first = setup();
     const { code, out } = await first.install(undefined, { NO_START: "1" });
     expect(code).toBe(1);
@@ -257,10 +265,19 @@ describe("Linux", () => {
     expect(existsSync(first.program) || existsSync(first.unit)).toBe(false);
     expect(first.log().join()).not.toContain("vindu pair");
 
-    const second = setup();
-    second.put(second.program, "old");
-    expect((await second.install(undefined, { NO_START: "1" })).code).toBe(1);
-    expect(existsSync(second.program) && existsSync(second.unit)).toBe(true);
+    const OLD = `#!/bin/sh\necho "old $*" >> "$LOG"\n`;
+    for (const breaks of ["service", "restart", "crash"]) {
+      const second = setup();
+      second.put(second.program, OLD);
+      if (breaks === "restart") second.put(join(second.root, "bin/systemctl"), `#!/bin/sh\n[ "$2" != show ] || { echo 7; exit; }\necho "systemctl $*" >> "$LOG"\n[ "$2" != restart ] || ! grep -q 9.9.9 "${second.program}"\n`);
+      // systemd is content with the restart, and the program ends a moment later, again and again: a new process each time
+      if (breaks === "crash") second.put(join(second.root, "bin/systemctl"), `#!/bin/sh\n[ "$2" != show ] || { grep -q 9.9.9 "${second.program}" && echo $$ || echo 7; exit; }\necho "systemctl $*" >> "$LOG"\n`);
+      const { code, out } = await second.install(undefined, breaks === "service" ? { NO_START: "1" } : {});
+      expect([code, readFileSync(second.program, "utf8")]).toEqual([1, OLD]);
+      expect(out).toContain("the old one is back and runs");
+      expect(second.log().slice(-2)).toEqual(["old service on", "systemctl --user restart vindu.service"]);
+      expect(readdirSync(dirname(second.program))).toEqual(["vindu"]);
+    }
   });
 
   test("a program that does not run here replaces nothing", async () => {
@@ -327,7 +344,7 @@ describe("the folder with the code", () => {
     const { inTerminal, home, log } = setup();
     mkdirSync(join(home, "src"));
     expect((await inTerminal(["\x03"])).code).not.toBe(0);
-    expect(log().at(-1)).toBe("vindu --version");
+    expect(log().at(-1)).toBe("vindu status");
   });
 
   test("without a terminal, in CI with one, and with the output in a file, it never asks and says in one line how to name it", async () => {
@@ -358,15 +375,37 @@ describe("the folder with the code", () => {
     }
   });
 
+  test("a pairing that the real runner does not accept gets a new code, and one that it accepts stays", async () => {
+    const device = { id: "device-1", name: "studio", email: "a@example.com" };
+    const old = { "config.json": { server: "https://www.vindu.day", device, sources: { git: { on: false, onSeq: 1, content: false } } }, "tokens.json": { device: "device-1", main: "vdd_made_up" } };
+    const cases: [string, object, boolean][] = [
+      ["the same pairing", {}, true],
+      ["tokens from before they named their machine", { "tokens.json": { main: "vdd_made_up" } }, false],
+      ["a pairing that stopped between its two files", { "tokens.json": { device: "device-2", main: "vdd_made_up" } }, false],
+      ["a machine that was removed on the board", { "run.json": { device: "device-1", removed: true, sources: {} } }, false],
+      ["damaged settings", { "config.json": "not an object" }, false],
+    ];
+    for (const [name, changed, isConnected] of cases) {
+      const server = new FakeServer();
+      server.pairing.shift();
+      const listener = server.listen();
+      const { install, home, put, useRealRunner } = setup();
+      useRealRunner();
+      for (const [file, value] of Object.entries({ ...old, ...changed })) put(join(home, ".vindu", file), typeof value === "string" ? value : JSON.stringify(value));
+      const { code, out } = await install(["--from", join(home, "../release"), "--server", listener.url.origin]);
+      listener.stop(true);
+      expect(out.includes("connected already"), name).toBe(isConnected);
+      expect(out.includes("Connected as"), name).toBe(!isConnected && name !== "damaged settings");
+      expect(code, name).toBe(name === "damaged settings" ? 1 : 0);
+    }
+  });
+
   test("the real runner checks the folder, the question comes again, and the path stays on this machine", async () => {
     const server = new FakeServer();
     server.pairing.shift(); // confirmed at the first question, to save time
     const listener = server.listen();
-    const { inTerminal, home, release, put } = setup();
-    // The checksum is of the file that the installer copies, so the real runner is behind it.
-    put(join(release, "vindu-linux-arm64"), `#!/bin/sh\n[ "$1" = service ] || exec '${process.execPath}' '${join(import.meta.dir, "../../src/cli.ts")}' "$@"\n`);
-    const sum = new Bun.CryptoHasher("sha256").update(readFileSync(join(release, "vindu-linux-arm64"))).digest("hex");
-    writeFileSync(join(release, "SHA256SUMS"), `${sum}  vindu-linux-arm64\n`);
+    const { inTerminal, home, release, useRealRunner } = setup();
+    useRealRunner();
     for (const name of ["My code", "shut", "Documents"]) mkdirSync(join(home, name));
     writeFileSync(join(home, "file"), "");
     symlinkSync(join(home, "Documents"), join(home, "link"));
@@ -395,7 +434,7 @@ describe("macOS", () => {
     put(join(apps, "VinduRunner.app/old-file"), "old");
     const { code, out } = await install();
     expect(code).toBe(0);
-    expect(log()).toEqual([`after-install ${apps}/VinduRunner.app/Contents/Resources/after-install.sh`, "vindu --version", "vindu pair"]);
+    expect(log()).toEqual([`after-install ${apps}/VinduRunner.app/Contents/Resources/after-install.sh`, "vindu --version", "vindu status", "vindu pair"]);
     expect(readdirSync(join(apps, "VinduRunner.app"))).toEqual(["Contents"]);
     expect(out).not.toContain("PATH"); // after-install.sh says it
   });
@@ -412,6 +451,14 @@ describe("macOS", () => {
     failing.put(join(failing.root, "after"), "exit 3\n");
     expect((await failing.install()).code).toBe(1);
     expect(failing.log()).toEqual([]);
+
+    const update = setup("Darwin", "arm64");
+    update.put(join(update.root, "after"), "exit 3\n");
+    update.put(join(update.apps, "VinduRunner.app/Contents/Resources/after-install.sh"), 'echo "old after-install" >> "$LOG"\n');
+    const failed = await update.install();
+    expect(failed.code).toBe(1);
+    expect(failed.out).toContain("the old one is back and runs");
+    expect(update.log(), "the old app is there and set up again").toEqual(["old after-install"]);
   });
 
   test("with sudo it changes nothing, because the files would belong to root", async () => {

@@ -17,8 +17,8 @@ export type Config = {
   device?: { id: string; name: string; email: string };
   sources: Record<string, SourceSettings>;
 };
-/** `deep` is for the second program on a Mac, from M4. */
-export type Tokens = { main: string; deep?: string };
+/** `device` is the one they were made for. `deep` is for the second program on a Mac, from M4. */
+export type Tokens = { device: string; main: string; deep?: string };
 export type Secrets = Record<string, string>;
 
 /**
@@ -64,6 +64,11 @@ export class State {
 
   config = (): Config => this.read("config.json") ?? { server: DEFAULT_SERVER, sources: {} };
   tokens = (): Tokens | undefined => this.read("tokens.json");
+  /** None when the two files are of different pairings: "vindu pair" writes one after the other and can stop in between, and a token goes only to the server that made it. */
+  tokensOf = ({ device }: Config): Tokens | undefined => {
+    const tokens = this.tokens();
+    return device && tokens?.device === device.id ? tokens : undefined;
+  };
   secrets = (): Secrets => this.read("secrets.json") ?? {};
   /** The service makes this file again, so a damaged one counts as none. */
   run = (): RunState => {

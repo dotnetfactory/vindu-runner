@@ -81,6 +81,7 @@ export async function runProgram(command: string[], { limitSec = 20, limitBytes 
     ]);
     await Promise.race([all, givenUp.promise]);
   } finally {
+    kill(pid); // what it has started and left behind
     groups.delete(pid);
     clearTimeout(timer);
     clearInterval(watch);

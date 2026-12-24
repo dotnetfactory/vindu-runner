@@ -82,7 +82,7 @@ export function macSources({
         return { note: `Last read: ${time(about.lastOk)}.${about.lastOk === about.at ? "" : ` At the last try ${app} was using its data.`}${about.refused ? ` The board refused some data: ${about.refused}` : ""}` };
       },
       async setUp() {
-        if (!state.tokens()?.deep) return say("This Mac was connected before vindu could read it. Type `vindu pair` once more.");
+        if (!state.tokensOf(state.config())?.deep) return say("This Mac was connected before vindu could read it. Type `vindu pair` once more.");
         let is = await look();
         if (is === "permission_needed") {
           say(`

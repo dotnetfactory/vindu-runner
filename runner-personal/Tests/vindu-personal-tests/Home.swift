@@ -53,7 +53,7 @@ final class Home {
   func settings(device: String? = nil, deep: String? = "vdd_deep") {
     if let device { self.device = device }
     try! write("config.json", ["server": "https://www.vindu.day", "device": ["id": self.device, "name": "studio", "email": "owner@example.com"], "sources": sources])
-    try! write("tokens.json", ["main": "vdd_main", "deep": deep])
+    try! write("tokens.json", ["device": self.device, "main": "vdd_main", "deep": deep])
   }
   private var device = ""
 

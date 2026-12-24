@@ -24,7 +24,7 @@ async function machine(approved = backup) {
   const server = new FakeServer(clock);
   const sandbox = new FakeSandbox();
   const state = new State(join(newHome(), ".vindu"));
-  state.writeTokens({ main: FAKE.main });
+  state.writeTokens({ device: FAKE.deviceId, main: FAKE.main });
   state.writeConfig({ ...state.config(), device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: {} });
   storeApproved(state, approved, 1);
   const programs: { command: string[]; limits: Limits; end: (output?: Partial<Output>) => Promise<void> }[] = [];
@@ -206,6 +206,16 @@ describe("only what was approved here", () => {
     writeFileSync(join(m.state.dir, "items/item-1.txt"), backup.payload.replace("a  b", "a b"));
     await m.send();
     expect([m.programs, m.results()]).toEqual([[], refused("changed")]);
+  });
+
+  test("not one that was changed or removed while the board was asked", async () => {
+    for (const change of [(m: Awaited<ReturnType<typeof machine>>) => writeFileSync(join(m.state.dir, "items/item-1.txt"), "changed"), (m: Awaited<ReturnType<typeof machine>>) => removeHere(m.state, "backup-now")]) {
+      const m = await machine();
+      m.started = async () => void change(m);
+      await m.send();
+      await m.clock.advance(MIN);
+      expect([m.programs, m.results()]).toEqual([[], [{ commandId: "command-1", status: "started" }, ...refused("changed")]]);
+    }
   });
 
   test("id and hash must both match, and the name does not count", async () => {

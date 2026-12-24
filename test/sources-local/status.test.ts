@@ -23,7 +23,7 @@ function machine() {
   const listener = server.listen();
   cleanUp.push(() => listener.stop(true));
   const state = new State(join(home, ".vindu"));
-  state.writeTokens({ main: FAKE.main });
+  state.writeTokens({ device: FAKE.deviceId, main: FAKE.main });
   state.writeConfig({ server: listener.url.origin, device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: {} });
   const start = (args: string[]) => Bun.spawn([process.execPath, join(import.meta.dir, "../../src/cli.ts"), ...args], { env: { PATH: process.env.PATH, HOME: home }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   async function vindu(...args: string[]) {

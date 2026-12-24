@@ -27,7 +27,7 @@ const name = MAC_SOURCES_SHIPPED[0];
 function machine(answers: (string | undefined)[] = ["on"]) {
   const home = realpathSync(newHome());
   const state = new State(join(home, ".vindu"));
-  state.writeTokens({ main: FAKE.main, deep: FAKE.deep });
+  state.writeTokens({ device: FAKE.deviceId, main: FAKE.main, deep: FAKE.deep });
   state.writeConfig({ server: "http://127.0.0.1:1", device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: {} });
   const said: string[] = [];
   const started: string[][] = [];
@@ -112,7 +112,7 @@ describe("the walk after turning one on", () => {
     await never.source("mail").setUp!();
     expect(never.said.join()).toContain("no data");
     const old = machine();
-    old.state.writeTokens({ main: FAKE.main });
+    old.state.writeTokens({ device: FAKE.deviceId, main: FAKE.main });
     await old.source("mail").setUp!();
     expect(old.started).toEqual([]);
     expect(old.said.join()).toContain("vindu pair");

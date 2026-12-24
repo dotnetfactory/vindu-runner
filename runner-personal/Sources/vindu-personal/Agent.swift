@@ -7,7 +7,7 @@ import Foundation
 private struct Settings: Decodable, Equatable {
   struct Device: Decodable, Equatable { let id: String }
   struct Source: Decodable, Equatable { let on: Bool, onSeq: Int, content: Bool }
-  struct Tokens: Decodable { let deep: String? }
+  struct Tokens: Decodable { let device: String, deep: String? }
   let server: String
   let device: Device
   let sources: [String: Source]
@@ -17,7 +17,7 @@ private struct Settings: Decodable, Equatable {
   init(in folder: URL, for board: String) throws {
     self = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: folder.appending(path: "config.json")))
     let tokens = try JSONDecoder().decode(Tokens.self, from: Data(contentsOf: folder.appending(path: "tokens.json")))
-    guard let deep = tokens.deep, server == board else { throw Problem.failed }
+    guard let deep = tokens.deep, tokens.device == device.id, server == board else { throw Problem.failed }
     token = deep
   }
 }
@@ -143,8 +143,10 @@ struct Agent {
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = json(body)
     guard request.httpBody!.count <= Limits.pushBytes, let (data, status) = try? await send(request) else { return .failed }
-    if status == 401 { return .removed }
-    guard status == 200, let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let refused = answer["refused"] as? [[String: Any]] else { return .failed }
+    let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    // Without our own code a 401 comes from something in between, such as the proxy of a company
+    if status == 401, answer?["code"] as? String == "not_signed_in" { return .removed }
+    guard status == 200, let refused = answer?["refused"] as? [[String: Any]] else { return .failed }
     // Only the codes of our own list look like this. Anything else must not get into a file that is shown in a terminal.
     let reasons = Set(refused.compactMap { $0["reason"] as? String }.filter { $0.wholeMatch(of: /[a-z_]+/) != nil })
     return .done(reasons: reasons.sorted())

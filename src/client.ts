@@ -1,9 +1,10 @@
 // The only file that calls vindu, and what the runner does with each kind of answer.
+import { LIMITS } from "./protocol";
 import type { Clock } from "./schedule";
 
 const CALL_SEC = 30;
 const LONGEST_WAIT_SEC = 5 * 60;
-const UNPAID_WAIT_SEC = 60 * 60;
+const LONGEST_RETRY_AFTER_SEC = 60 * 60;
 
 /** `status` is 0 when no usable answer came. `body` is the parsed JSON, not checked. */
 export type Answer = { status: number; body?: any; retryAfter?: number };
@@ -41,11 +42,15 @@ export class Client {
       if (status >= 300 && status < 400) return { status: 0 };
       const retryAfter = Number(response.headers.get("retry-after")) || undefined;
       if (status === 204) return { status };
+      let answer;
       try {
-        return { status, body: JSON.parse(text), retryAfter };
+        answer = JSON.parse(text);
       } catch {
-        return status < 300 ? { status: 0 } : { status, retryAfter }; // a page instead of our JSON
+        if (status < 300) return { status: 0 }; // a page instead of our JSON
       }
+      // A 401 ends the pairing for good. Without our own code it comes from something in between, such as the proxy of a company.
+      if (status === 401 && answer?.code !== "not_signed_in") return { status: 0 };
+      return { status, body: answer, retryAfter };
     } catch {
       return { status: 0 };
     } finally {
@@ -67,11 +72,11 @@ export class Waits {
     this.failures = 0;
   }
 
-  /** Seconds: an hour without a subscription, else 1 second, doubling up to 5 minutes, with random spread. */
+  /** Seconds: the same few minutes each time without a subscription, else 1 second, doubling up to 5 minutes, with random spread. */
   next({ status, retryAfter = 0 }: Answer): number {
-    if (status === 402) return UNPAID_WAIT_SEC;
+    if (status === 402) return LIMITS.unpaidWaitSec;
     const full = Math.min(2 ** this.failures++, LONGEST_WAIT_SEC);
-    return Math.max(full * (0.5 + this.random() / 2), Math.min(retryAfter, UNPAID_WAIT_SEC));
+    return Math.max(full * (0.5 + this.random() / 2), Math.min(retryAfter, LONGEST_RETRY_AFTER_SEC));
   }
 }
 
@@ -79,7 +84,7 @@ export class Waits {
 export function explain({ status }: Answer): string {
   if (status === 0) return "vindu could not be reached. The runner keeps trying.";
   if (status === 401) return "This machine was removed from the board. Type `vindu pair` to connect it again.";
-  if (status === 402) return "The trial or subscription has ended. The runner asks again every hour.";
+  if (status === 402) return `The trial or subscription has ended, or the trial can store no more. The runner asks again every ${LIMITS.unpaidWaitSec / 60} minutes.`;
   if (status === 429) return "vindu asked the runner to slow down. It keeps trying.";
   if (status >= 500) return "vindu has a problem. The runner keeps trying.";
   return "vindu refused a call. Check for a newer version of the runner.";

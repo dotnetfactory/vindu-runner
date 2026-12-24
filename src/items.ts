@@ -159,7 +159,7 @@ const seconds = () => Math.floor(Date.now() / 1000);
 export async function approve(state: State, wanted?: string): Promise<number> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Type `vindu approve` yourself in a terminal: it shows a text to read and asks a question.");
   const config = state.config();
-  const token = state.tokens()?.main;
+  const token = state.tokensOf(config)?.main;
   if (!config.device || !token) throw new Error("This machine is not connected to a board. Type `vindu pair`.");
   const client = new Client(config.server, realClock);
   const { status, body } = await client.call("GET", "/runner/items", { token });

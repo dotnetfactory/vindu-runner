@@ -31,7 +31,7 @@ export async function run(parts: Parts): Promise<void> {
   while (!signal.aborted) {
     const last = state.run();
     const config = quietly(state.config);
-    const token = quietly(state.tokens)?.main;
+    const token = config && quietly(() => state.tokensOf(config))?.main;
     const id = config?.device?.id;
     if (id && token && removed !== id && !(last.removed && last.device === id)) {
       if (await connected(parts, config as Paired, token, last, checked)) removed = id;
@@ -197,12 +197,12 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
         waits.reset();
         stored(batch, answer.body);
         reached();
-      } else if (answer.status >= 400 && answer.status < 500 && ![401, 402, 429].includes(answer.status)) {
-        // Sending it again would give the same answer.
+      } else if ([400, 413, 422].includes(answer.status) && /^[a-z_]+$/.test(answer.body?.code ?? "")) {
+        // Our server says that this body is wrong, so it would say so again. Any other 4xx can come from a proxy, or while the site changes.
         waits.reset();
         queue.sent(batch, () => false);
         failed(answer);
-        log(`A push was dropped: ${answer.status} ${/^[a-z_]+$/.test(answer.body?.code) ? answer.body.code : ""}`);
+        log(`A push was dropped: ${answer.status} ${answer.body.code}`);
       } else {
         failed(answer);
         await clock.sleep(waits.next(isOk(answer) ? { status: 0 } : answer) * 1000, over.signal);

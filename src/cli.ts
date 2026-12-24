@@ -21,6 +21,9 @@ const ITEMS_HELP = `
   vindu approve [<name>]              Read what AI wrote for this machine, and say yes or no
   vindu items                         The collectors and actions you approved here
   vindu remove <name>                 Stop one of them and delete it here`;
+const CONTENT_HELP = `
+  vindu content on <name>             Send the text of a source too, such as titles
+  vindu content off <name>            Send only numbers again`;
 const HELP = `vindu ${RUNNER_VERSION}: sends numbers from this machine to your board
 
   vindu pair                          Connect this machine to your board
@@ -28,9 +31,7 @@ const HELP = `vindu ${RUNNER_VERSION}: sends numbers from this machine to your b
   vindu status                        What is on, the last contact and the last error
   vindu source on <name> [options]    Send a source to the board
   vindu source off <name>             Stop sending it. Its data stays on the board
-  vindu source remove <name>          Stop sending it and delete its data on the board
-  vindu content on <name>             Send the text of a source too, such as titles
-  vindu content off <name>            Send only numbers again
+  vindu source remove <name>          Stop sending it and delete its data on the board${CONTENT_HELP}
   vindu secret set <NAME>             Store a key that a source needs, on this machine only${ITEMS_HELP}
   vindu uninstall                     Remove the runner, its settings and its keys
   vindu --version`;
@@ -72,7 +73,8 @@ export async function main(argv: string[], sources: Source[] = builtIn, sandbox:
       await run({ state, sources, clock: realClock, random: Math.random, signal: new AbortController().signal, sandbox });
     } else if (command === "service" && (action === "on" || action === "off" || action === "status") && argv.length === 2) say(service(action));
     else {
-      say(sandbox.isMissing ? HELP.replace(ITEMS_HELP, "") : HELP);
+      const missing = [...(sandbox.isMissing ? [ITEMS_HELP] : []), ...(sources.some(({ hasContent }) => hasContent) ? [] : [CONTENT_HELP])];
+      say(missing.reduce((help, lines) => help.replace(lines, ""), HELP));
       return argv.length && !(argv.length === 1 && ["help", "--help", "-h"].includes(command)) ? 2 : 0;
     }
     return 0;
@@ -120,7 +122,7 @@ async function pair(state: State, sources: Source[], args: string[]) {
   if (!isName(name) || !String(tokens?.main).startsWith(TOKEN_PREFIXES.device)) throw new Error("vindu sent an answer this version does not know. Check for a newer version of the runner.");
 
   // Tokens first: the service takes a new device id in the settings as the sign to start again.
-  state.writeTokens({ main: tokens.main, deep: tokens.deep });
+  state.writeTokens({ device: deviceId, main: tokens.main, deep: tokens.deep });
   const old = state.config();
   const config: Config = { ...old, server, device: { id: deviceId, name, email: plain(email) } };
   if (!old.device) firstSources(config, sources); // pairing again leaves every source as it was
@@ -193,7 +195,7 @@ async function remove(state: State, sources: Source[], name: string) {
   }
   if (stored.length) state.writeSecrets(secrets);
 
-  const token = state.tokens()?.main;
+  const token = state.tokensOf(config)?.main;
   if (!config.device || !token) return say(`${name} is off.`);
   say(`${name} is off. Deleting its data on the board. This can take a minute.`);
   const answer = await new Client(config.server, realClock).call("DELETE", `/sources/${config.device.name}/${name}?onSeq=${entry.onSeq}`, { token, limitSec: DELETE_SEC });
@@ -273,7 +275,7 @@ async function show(state: State, sources: Source[], name: string | undefined, a
     ...Object.entries(secrets).flatMap(([name, secret]) => [[name, secret], [name, privateKey(secret)]]),
     ...Object.entries(state.tokens() ?? {}).map(([name, token]) => [`tokens.${name}`, token]),
   ]
-    .filter(([, secret]) => secret)
+    .filter(([name, secret]) => secret && name !== "tokens.device") // that one is only an id
     .sort(([, a], [, b]) => b.length - a.length); // a key can start with another one
   const leaked = new Set<string>();
   const hide = (value: unknown): any => {
@@ -326,7 +328,7 @@ function status(state: State, sources: Source[], sandbox: Sandbox) {
   const now = state.run();
 
   say(`vindu ${RUNNER_VERSION}`);
-  if (!config.device) say("This machine is not connected to a board. Type `vindu pair`.");
+  if (!config.device || !state.tokensOf(config)) say("This machine is not connected to a board. Type `vindu pair`.");
   else {
     const about = now.device === config.device.id ? now : undefined; // else what is stored is about an earlier pairing
     say(`Machine:       ${config.device.name}, on the board of ${config.device.email}`);

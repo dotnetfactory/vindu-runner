@@ -27,7 +27,7 @@ function machine(...approved: ReturnType<typeof item>[]) {
   const sandbox = new FakeSandbox();
   const state = new State(join(newHome(), ".vindu"));
   const seconds = () => Math.floor(clock.now() / SEC);
-  state.writeTokens({ main: FAKE.main });
+  state.writeTokens({ device: FAKE.deviceId, main: FAKE.main });
   state.writeConfig({ ...state.config(), device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: { machine: { on: true, onSeq: 1, content: false } } });
   let offline = false;
   const fetch = async (url: string, init: RequestInit) => {

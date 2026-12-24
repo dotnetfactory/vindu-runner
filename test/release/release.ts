@@ -270,6 +270,18 @@ describe("check-release.sh", () => {
   });
 });
 
+test("the real install.sh refuses the release when one byte of the Mac app was changed, and installs nothing", async () => {
+  const folder = join(temp(), "release");
+  cpSync(good, folder, { recursive: true });
+  const zip = join(folder, "vindu-darwin-arm64.zip");
+  const bytes = readFileSync(zip);
+  bytes[bytes.length >> 1] ^= 1;
+  writeFileSync(zip, bytes);
+  const [home, apps] = [temp(), temp()];
+  expect(await run(["sh", join(good, "install.sh"), "--from", folder, "--apps", apps], home, cleanEnv(home))).toEqual({ code: 1, out: expect.stringContaining("The checksum of vindu-darwin-arm64.zip is wrong") });
+  expect([readdirSync(home), readdirSync(apps)]).toEqual([[], []]);
+});
+
 test("the real install.sh installs the release on this Mac, in a temporary home folder, and connects it", async () => {
   // Turning the login item on would change this Mac, so the program in this copy of the app leaves that one step out.
   // The rest is the release. The login item itself is tested in a virtual machine: test/macos/run.sh.
@@ -279,7 +291,11 @@ test("the real install.sh installs the release on this Mac, in a temporary home 
   const program = join(folder, "app/VinduRunner.app/Contents/MacOS/vindu");
   await must(["mv", program, `${program}-real`], folder, releaseEnv);
   script(program, 'case "$*" in "service status") echo "not found" ;; "service on") echo enabled ;; *) exec "$0-real" "$@" ;; esac');
-  await must(["ditto", "-c", "-k", "--keepParent", "app/VinduRunner.app", "vindu-darwin-arm64.zip"], folder, releaseEnv);
+  // macOS kills a program with a Developer ID signature that is not in its own app any more, so the changed app is signed again, from the inside out.
+  const app = "app/VinduRunner.app";
+  await must(["codesign", "-f", "-s", "-", "--options", "runtime", "--entitlements", join(clone, "macos/app.entitlements"), `${program}-real`], folder, releaseEnv);
+  await must(["codesign", "-f", "-s", "-", app], folder, releaseEnv);
+  await must(["ditto", "-c", "-k", "--keepParent", app, "vindu-darwin-arm64.zip"], folder, releaseEnv);
   await must(["bash", "-c", "shasum -a 256 install.sh vindu-* > SHA256SUMS"], folder, releaseEnv);
 
   const [home, apps] = [temp(), temp()];
@@ -291,6 +307,7 @@ test("the real install.sh installs the release on this Mac, in a temporary home 
   expect(out).toContain("Connected as studio");
   expect(server.to("/pair")).toHaveLength(1);
   expect(readdirSync(apps).sort()).toEqual([...(MAC_SOURCES_SHIPPED.length ? ["VinduPersonal.app"] : []), "VinduRunner.app"]);
+  await must(["codesign", "--verify", "--strict", join(apps, "VinduRunner.app")], home, cleanEnv(home));
   expect(await must([join(home, ".local/bin/vindu"), "--version"], home, cleanEnv(home))).toBe(RUNNER_VERSION);
   expect(existsSync(join(home, ".vindu/tokens.json"))).toBe(true);
   expect(existsSync(join(home, "Library/LaunchAgents"))).toBe(false);

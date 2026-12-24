@@ -32,6 +32,13 @@ describe("an action", () => {
     expect([isAlive(child), existsSync(join(cwd, "late"))]).toEqual([false, false]);
   });
 
+  test("that ends by itself leaves nothing running that it has started", async () => {
+    const { ended, out } = await sh("sleep 60 >/dev/null 2>&1 & echo $!", {});
+    expect(ended).toBe("exit");
+    for (let i = 0; i < 40 && isAlive(Number(out)); i++) await Bun.sleep(50);
+    expect(isAlive(Number(out))).toBe(false);
+  });
+
   test("ends when it and what it has started use too much memory together", async () => {
     // Two programs, each under the limit
     const hold = `"${process.execPath}" -e 'const held = Buffer.alloc(80_000_000, 1); setTimeout(() => held, 30_000)'`;

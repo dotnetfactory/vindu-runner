@@ -76,7 +76,7 @@ export class FakeServer {
     this.onRequest?.(recorded);
 
     const reply = this.replies.get(path);
-    if (reply && reply.times-- > 0) return Response.json(reply.body ?? { error: "Set by the test", code: "test" }, { status: reply.status, headers: reply.headers });
+    if (reply && reply.times-- > 0) return Response.json(reply.body ?? { error: "Set by the test", code: reply.status === 401 ? "not_signed_in" : "test" }, { status: reply.status, headers: reply.headers });
 
     if (path === "/pair") return Response.json({ userCode: "K7QM-42XD", secret: FAKE.secret, url: "https://www.vindu.day/link", expiresInSec: this.expiresInSec });
     if (path === "/pair/status") return Response.json(this.pairing.length > 1 ? this.pairing.shift() : this.pairing[0]);

@@ -192,6 +192,15 @@ import Testing
   }
 
   // Nothing waits on this Mac: what could not be sent is read again. So each of these changes also ends the old data.
+  /// "vindu pair" writes tokens.json and then config.json, and can stop between them.
+  @Test func aTokenOfAnotherPairingIsNotSent() async throws {
+    let home = try Home(["mail"])
+    home.turnOn("mail")
+    try home.write("tokens.json", ["device": "device-2", "deep": "vdd_other"])
+    #expect(await home.run() == false)
+    #expect(home.requests.isEmpty)
+  }
+
   @Test(arguments: ["paired again", "removed", "off", "off and on", "content off"])
   func nothingFromBeforeAChangeIsSent(change: String) async throws {
     let home = try Home(["messages"])
@@ -248,7 +257,7 @@ import Testing
     #expect(home.requests.count == 3)
   }
 
-  @Test(arguments: [402, 429, 500, 302]) func anotherAnswerIsTriedAgainAtTheNextRun(status: Int) async throws {
+  @Test(arguments: [401, 402, 429, 500, 302]) func anotherAnswerIsTriedAgainAtTheNextRun(status: Int) async throws {
     let home = try Home()
     home.turnOn("mail")
     home.answer = { _ in (status, ["code": "x"]) }
@@ -340,7 +349,7 @@ import Testing
     let line = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
     let address = try #require(line.firstMatch(of: /http:\/\/127\.0\.0\.1:\d+/), "bun is not installed, or the fake server did not start")
     try home.write("config.json", ["server": String(address.0), "device": ["id": "device-1"], "sources": home.sources])
-    try home.write("tokens.json", ["deep": "vdd_" + String(repeating: "d", count: 43)])
+    try home.write("tokens.json", ["device": "device-1", "deep": "vdd_" + String(repeating: "d", count: 43)])
     for round in 0..<4 {
       #expect(await Agent(home: home.url, shipped: all, board: String(address.0), now: Date() + Double(round * 60), send: send).run())
     }

@@ -76,17 +76,24 @@ If this system has systemd, sign in directly as the user who will run vindu, not
     cp "$tmp/$file" "$bin.new"
     chmod 755 "$bin.new"
     "$bin.new" --version >/dev/null 2>&1 || stop "This program does not run on this system. Nothing was changed."
+    [ -z "$old" ] || cp -p "$bin" "$tmp/old"
     mv -f "$bin.new" "$bin"
 
-    if ! "$bin" service on >/dev/null; then
-      [ -z "$old" ] || stop "The new version is in place, but its service did not start."
+    # systemd says yes before the program has begun, and starts one that ends again after 2 seconds, as a new process.
+    process() { systemctl --user show -p MainPID --value vindu.service; }
+    stays() { was=$(process); sleep 3; [ "${was:-0}" != 0 ] && [ "$was" = "$(process)" ]; }
+    # "service on" leaves a running program alone, and that is the old one.
+    start() { "$bin" service on >/dev/null && { [ -z "$old" ] || systemctl --user restart vindu.service; } && stays; }
+    if ! start; then
+      if [ -n "$old" ]; then
+        cp -p "$tmp/old" "$bin.new" && mv -f "$bin.new" "$bin" && start || stop "The new version did not start, and the old one could not be started again. Try again."
+        stop "The new version did not start, so the old one is back and runs."
+      fi
       systemctl --user disable --now vindu.service >/dev/null 2>&1 || true
       rm -f "$unit" "$bin"
       systemctl --user daemon-reload || true
       stop "The service did not start, so what was installed is removed again."
     fi
-    # "service on" leaves a running program alone, and that is the old one.
-    [ -z "$old" ] || systemctl --user restart vindu.service
 
     # Without polkit the second command is refused even when lingering is on already.
     [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] || loginctl --no-ask-password enable-linger >/dev/null 2>&1 || echo "
@@ -117,17 +124,25 @@ To type vindu without its folder, add this line to the settings file of your she
       [ ! -e "$tmp/old" ] || mv "$tmp/old" "$app"
       stop "The app could not be put into $apps."
     }
-    sh "$app/Contents/Resources/after-install.sh" || stop "The app is in $apps, but it could not be set up. Try again."
+    after=Contents/Resources/after-install.sh
+    sh "$app/$after" || {
+      [ -e "$tmp/old" ] || stop "The app is in $apps, but it could not be set up. Try again."
+      rm -rf "$app" && mv "$tmp/old" "$app" && sh "$app/$after" || stop "The new version could not be set up, and the old one could not be started again. Try again."
+      stop "The new version could not be set up, so the old one is back and runs."
+    }
   fi
   echo "
 vindu $("$bin" --version) is installed."
 
   # --- Connect ---
 
-  if [ -e "$HOME/.vindu/tokens.json" ]; then
-    echo "This machine is connected already, so it needs no new code. To connect it to another vindu account: ~/.local/bin/vindu pair"
-    return
-  fi
+  # Only the runner knows if a pairing still counts. A file of one does not say so.
+  case $("$bin" status 2>&1 || true) in
+    *'Type `vindu pair`'*) ;;
+    *'Machine: '*)
+      echo "This machine is connected already, so it needs no new code. To connect it to another vindu account: ~/.local/bin/vindu pair"
+      return ;;
+  esac
 
   name_folder="type: ~/.local/bin/vindu source on git --folder <path>"
   no_folder="No commits are counted yet. To name the folder with your code, $name_folder"

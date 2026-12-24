@@ -29,8 +29,10 @@ export async function runAction({ id: commandId, itemId, sha256 }: Pick<Command,
   }
 
   // The hash is worked out again here, and what runs is the text that it was worked out from.
-  const item = readItems(state).find((item) => item.id === itemId && item.sha256 === sha256);
-  const text = isReady && item?.kind === "action" && item.state === "approved" ? approvedText(state, item) : undefined;
+  const find = () => readItems(state).find((item) => item.id === itemId && item.sha256 === sha256);
+  const textOf = (item: ReturnType<typeof find>) => (isReady && item?.kind === "action" && item.state === "approved" ? approvedText(state, item) : undefined);
+  const item = find();
+  const text = textOf(item);
   if (!item || text === undefined) {
     log("The board asked for an action that is not approved here in this form, or items are off. Nothing ran.");
     return tell({ status: "refused", errorClass: isReady ? "changed" : "not_ready" });
@@ -46,6 +48,11 @@ export async function runAction({ id: commandId, itemId, sha256 }: Pick<Command,
   if (status !== 204 || waited < 0 || waited >= LIMITS.runActionLifetimeSec * 1000) {
     log(`${name}: the answer of the board came too late. Nothing ran.`);
     return tell({ status: "refused", errorClass: "late" });
+  }
+  // It can have been removed here while the board was asked
+  if (textOf(find()) !== text) {
+    log(`${name}: it was changed or removed meanwhile. Nothing ran.`);
+    return tell({ status: "refused", errorClass: "changed" });
   }
 
   const started = clock.now();

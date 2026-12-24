@@ -6,6 +6,7 @@ import { FAKE, FakeServer } from "../../scripts/fake-server";
 import { systemd } from "../../src/cli";
 import { RUNNER_VERSION } from "../../src/protocol";
 import { sandbox } from "../../src/sandbox";
+import { sources as builtIn } from "../../src/sources";
 import { State } from "../../src/state";
 import { modes, newHome } from "./helpers";
 
@@ -40,7 +41,7 @@ function setup() {
   const state = new State(join(home, ".vindu"));
   /** What "vindu pair" leaves behind, without its 2 seconds. */
   const paired = () => {
-    state.writeTokens({ main: FAKE.main, deep: FAKE.deep });
+    state.writeTokens({ device: FAKE.deviceId, main: FAKE.main, deep: FAKE.deep });
     const first = { on: true, onSeq: 1, content: false };
     state.writeConfig({ server: address, device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: { machine: first, ai_tools: first } });
   };
@@ -71,7 +72,7 @@ describe("pair", () => {
     const polls = server.to("/pair/status");
     expect(polls.map((p) => p.body)).toEqual([{ secret: FAKE.secret }, { secret: FAKE.secret }]);
     expect(polls[1].at - polls[0].at).toBeGreaterThanOrEqual(1);
-    expect(state.tokens()).toEqual({ main: FAKE.main, deep: FAKE.deep });
+    expect(state.tokens()).toEqual({ device: FAKE.deviceId, main: FAKE.main, deep: FAKE.deep });
     const { machine, ai_tools } = state.config().sources;
     expect(machine).toEqual({ on: true, onSeq: expect.any(Number), content: false });
     expect(ai_tools).toEqual(machine);
@@ -449,6 +450,15 @@ describe("preview", () => {
 });
 
 describe("source remove", () => {
+  test("after a pairing that stopped between its two files, nothing goes to the server before, and status says what to type", async () => {
+    const { vindu, server, state, paired } = setup();
+    paired();
+    state.writeTokens({ device: "device-2", main: "vdd_of-another-server" });
+    expect((await vindu(["source", "remove", "machine"])).code).toBe(0);
+    expect(server.requests).toEqual([]);
+    expect((await vindu(["status"])).out).toContain("This machine is not connected to a board. Type `vindu pair`.");
+  });
+
   test("turns off, forgets the secret, then deletes, and needs no other call, so it works after the subscription has ended", async () => {
     const { vindu, paired, state, server } = setup();
     paired();
@@ -551,6 +561,11 @@ test("--version and help", async () => {
   const help = await vindu([]);
   for (const command of ["pair", "preview", "status", "source on", "source off", "source remove", "content on", "secret set", "uninstall"]) expect(help.out).toContain(`vindu ${command}`);
   expect(help.out).not.toContain("vindu run");
+});
+
+test("the help speaks of text only when a source of this version has some", async () => {
+  const help = Bun.spawnSync([process.execPath, join(import.meta.dir, "../../src/cli.ts")], { env: env(newHome()) }).stdout.toString();
+  expect(help.includes("vindu content")).toBe(builtIn.some(({ hasContent }) => hasContent));
 });
 
 test("the help and the status speak of collectors and actions only when this version can run them", async () => {

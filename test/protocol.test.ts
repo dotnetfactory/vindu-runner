@@ -99,6 +99,7 @@ test("limits are those of the API contract", () => {
     intervalMaxSec: 86_400,
     nextBytes: 65_536,
     longPollSec: 25,
+    unpaidWaitSec: 300,
     runActionLifetimeSec: 5,
     removeItemLifetimeSec: 604_800,
     collectorMinEverySec: 60,
