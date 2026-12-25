@@ -7,9 +7,9 @@ import { newHome } from "../core/helpers";
 
 export const PASSWORD = "made-upp-pass-word";
 
-/** The time zone of this machine, for one test. */
+const before = process.env.TZ;
+/** The time zone of this machine, for one test. A test can change it more than once: bun runs the first onTestFinished first. */
 export function inZone(zone: string) {
-  const before = process.env.TZ;
   process.env.TZ = zone;
   onTestFinished(() => void (process.env.TZ = before ?? "UTC"));
 }

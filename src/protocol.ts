@@ -5,7 +5,7 @@
 // Times are whole Unix seconds. Every route is under /api/v1.
 
 /** Same as "version" in package.json. The board does not use it for the update notice, see PUBLISHED_RUNNER in the web app. */
-export const RUNNER_VERSION = "0.1.0";
+export const RUNNER_VERSION = "0.1.1";
 
 // --- Limits ---
 
@@ -160,7 +160,7 @@ export type PairStatusRequest = { secret: string };
 export type PairStatusResponse =
   | { status: "pending" }
   | { status: "expired" }
-  | { status: "confirmed"; deviceId: string; name: string; email: string; tokens: { main: string; deep?: string } } // deep on macOS only
+  | { status: "confirmed"; deviceId: string; name: string; email: string; accountId: string; tokens: { main: string; deep?: string } } // deep on macOS only
   | { status: "confirmed"; screenId: string; name: string; token: string }; // From M4
 
 // --- POST /runner/next --- 204 when nothing came within LIMITS.longPollSec

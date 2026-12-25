@@ -146,6 +146,14 @@ logged=$(admin "/usr/bin/log show --last 30m --style compact --predicate 'proces
 ! asked=$(grep day.vindu <<<"$logged") || fail "macOS asked for a permission, see dist/macos-test.png: $asked"
 
 say "Uninstalling"
+# First a second copy in another folder: it refuses, and the installed one goes on with its settings
+before=$(admin 'pgrep -xf "vindu run"')
+kept='find ~/.vindu ! -path "*/log*" ! -name run.json -type f -exec shasum {} + | sort; ls ~/.local/bin/vindu'
+settings=$(admin "$kept")
+! out=$(admin 'mkdir other && ditto /Applications/VinduRunner.app other/VinduRunner.app && echo y | other/VinduRunner.app/Contents/MacOS/vindu uninstall' 2>&1) || fail "the second copy did not refuse: $out"
+[[ $out == *"Another copy of vindu is installed"*"/Applications/VinduRunner.app/"* ]] || fail "the second copy did not say why: $out"
+[ "$(admin 'pgrep -xf "vindu run"; ~/.local/bin/vindu service status')" = "$before"$'\n'enabled ] || fail "it ended the installed one: $out"
+[ "$(admin "$kept")" = "$settings" ] || fail "it changed the settings of the installed one: $out"
 out=$(admin 'echo y | ~/.local/bin/vindu uninstall' 2>&1) || fail "uninstall failed: $out"
 left=$(admin 'ls /Applications | grep Vindu; ls -d ~/.vindu ~/.local/bin/vindu 2>/dev/null; launchctl list | grep day.vindu; true')
 [ -z "$left" ] || fail "uninstall left: $left"

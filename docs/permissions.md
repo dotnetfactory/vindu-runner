@@ -8,7 +8,7 @@ A list item (`-`) in this file is always one permission, and a `##` heading is a
 
 Uses the sign-in of GitHub's own command line program, `gh`. vindu never sees that sign-in: it asks `gh`, and `gh` asks GitHub.
 
-- **repo**: to count open pull requests and issues and to see the newest workflow run, also in private repositories. This permission could also write. GitHub has no smaller one for private repositories in `gh`. vindu makes only these calls, and all of them read: `GET /user`, `GET /user/repos`, `GET /search/issues`, `GET /repos/{owner}/{name}/actions/runs`
+- **repo**: to count pull requests and issues and to see the newest workflow run, also in private repositories. This permission could also write. GitHub has no smaller one for private repositories in `gh`. vindu makes only these calls, and all of them read: `GET /user`, `GET /user/repos`, `GET /search/issues`, `GET /repos/{owner}/{name}/actions/runs`, `POST /graphql`. The last one holds only searches: GitHub takes many in one call, and such a call only as a POST
 - **read:org**: to know which organizations you belong to: `GET /user/orgs`
 
 ### Turn it on
@@ -25,6 +25,14 @@ Open pull requests and open issues in the repositories of your account and of th
 is:pr is:open archived:false (user:your-name OR org:your-organization)
 is:issue is:open archived:false (user:your-name OR org:your-organization)
 ```
+
+**By day**: how many pull requests were opened and merged, and how many issues were opened and closed, on each of the last 30 days, for the same names. A day begins and ends at midnight on the clock of your machine, and today is still running. Archived repositories count here, because what happened there did happen. A pull request that was closed without a merge is not counted as merged. An issue counts on the day it was closed last, and not at all while it is open again. To compare one day, search with `created`, `merged` or `closed` and the difference of your time zone:
+
+```text
+is:pr merged:2026-12-23T00:00:00-05:00..2026-12-23T23:59:59-05:00 (user:your-name OR org:your-organization)
+```
+
+All 30 days are there after the first run. Every later run counts today, yesterday and one older day again, so a change on an older day can take 8 hours to show.
 
 With more than six names, vindu searches in groups and adds the results. The search page and vindu show only what your sign-in may see. An organization that asks for single sign-on is left out until you allow `gh` there; `vindu status` says when that happens.
 
@@ -66,6 +74,10 @@ Only amounts in the default currency of your account are counted. `vindu status`
 
 **Revenue** is the sum of successful charges in each full hour, before refunds and before Stripe's fees. Stripe's own page can show a net number, which is lower. A payment that takes days, such as a bank debit, counts in the hour in which vindu sees that it worked. A payment that Stripe shows only after its hour was sent, for example because the clock of your machine is ahead, counts in the next hour. This works for up to an hour. Payments that were already waiting when you turned the source on are not counted.
 
+**Revenue per day** is the same sum for each of the last 30 days, today last, up to the last full hour. The days are those of the time zone in your Stripe settings; without one, those of your machine. The 30 days are there from the first run: vindu reads the payments of that time once and then adds every new hour. In what it reads this way, a payment that took days counts on the day it was made, not on the day it worked. The same happens when vindu reads the days again: after you connect the machine again, change the key to another account, or change the time zone.
+
+With more than about 10,000 payments in 30 days, one run does not read them all. vindu then sends only the days that are complete, the newest first, and reads more with every run. `vindu status` says how many of the 30 days are there.
+
 ## Google Analytics
 
 Needs a service account: a sign-in for programs that you make in your own Google Cloud project.
@@ -91,7 +103,9 @@ Needs a service account: a sign-in for programs that you make in your own Google
 
 **Today** has active users, sessions and page views since midnight, as far as Google has worked through them. So it is too low during the day, and vindu reads it again every hour.
 
-Both use the time zone of the property. For small numbers, Google can hold back a part to protect visitors; `vindu status` says when it does.
+**Per day** has visitors, sessions and page views for each of the last 30 days, today last. Visitors are what Google calls active users. Somebody who comes on two days counts on both, so the days do not add up to the visitors of a month. vindu reads all 30 days again every hour, because Google still raises the numbers of the last days.
+
+All of them use the time zone of the property. For small numbers, Google can hold back a part to protect visitors; `vindu status` says when it does.
 
 ## Calendar
 

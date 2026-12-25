@@ -1,4 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
+import type { Collected } from "../../src/sources";
 import { stripe } from "../../src/sources/stripe";
 import { DAY, doc, HOUR, MIN, NOON, points, runner } from "../sources-local/helpers";
 import { expectListed, problem, provider, stranger, type Call } from "./helpers";
@@ -19,9 +20,11 @@ const sub = (items: Item[], more: Partial<Sub> = {}): Sub => ({ id: `sub_${n++}`
 const discount = (coupon: any, end: number | null = null) => ({ id: `di_${n++}`, end, coupon: { duration: "forever", percent_off: null, amount_off: null, currency: null, ...coupon } });
 const charge = (created: number, amount: number, more: Partial<Charge> = {}): Charge => ({ id: `ch_${n++}`, created, status: "succeeded", captured: true, refunded: false, currency: "usd", amount, amount_captured: amount, ...more });
 
-/** Stripe with made-up data. Lists have pages, and what is only sent when it was asked for with expand[] is missing otherwise. */
-function machine({ subs = [] as Sub[], charges = [] as Charge[], products = [{ id: "prod_shop", name: "Shop" }], currency = "usd" } = {}) {
-  const account = { subs, charges, products, currency };
+type Setup = { subs?: Sub[]; charges?: Charge[]; products?: { id: string; name: string }[]; currency?: string; timezone?: string; pages?: number; seconds?: number };
+
+/** Stripe with made-up data. Lists have pages, the newest charges come first, and what is only sent when it was asked for with expand[] is missing otherwise. */
+function machine({ subs = [], charges = [], products = [{ id: "prod_shop", name: "Shop" }], currency = "usd", timezone = "America/New_York", ...limits }: Setup = {}) {
+  const account = { id: "acct_made_up", subs, charges, products, currency, timezone };
   let special: (call: Call) => Response | undefined = () => undefined;
   const { fetch, calls, stop } = provider(["https://api.stripe.com"], (call) => {
     const { pathname, searchParams: q } = call.url;
@@ -43,17 +46,19 @@ function machine({ subs = [] as Sub[], charges = [] as Charge[], products = [{ i
     };
     const bare = ({ currency_options, ...p }: any) => (expand.includes("data.price.currency_options") ? { ...p, currency_options } : p);
     if (expand.some((e) => e.split(".").length > 4)) return Response.json({ error: {} }, { status: 400 });
-    if (pathname === "/v1/account") return { id: "acct_made_up", default_currency: account.currency };
+    if (pathname === "/v1/account") return { id: account.id, default_currency: account.currency, settings: account.timezone ? { dashboard: { timezone: account.timezone } } : null };
     if (pathname === "/v1/subscriptions") return list(account.subs.filter((s) => s.status !== "canceled").map((s) => ({ ...s, discounts: discounts(s.discounts), items: { data: s.items.slice(0, 10).map((i) => ({ ...i, price: bare(i.price), discounts: i.discounts.map((d) => d.id) })), has_more: s.items.length > 10 } })));
     if (pathname === "/v1/subscription_items") return list(account.subs.find((s) => s.id === q.get("subscription"))!.items.map((i) => ({ ...i, price: bare(i.price), discounts: discounts(i.discounts) })));
     if (pathname === "/v1/products") return list(account.products.filter((p) => q.getAll("ids[]").includes(p.id)));
-    if (pathname === "/v1/charges") return list(account.charges.filter((c) => c.created >= Number(q.get("created[gte]")) && c.created < Number(q.get("created[lt]"))));
+    if (pathname === "/v1/charges") return list(account.charges.filter((c) => c.created >= Number(q.get("created[gte]")) && c.created < Number(q.get("created[lt]"))).toSorted((a, b) => b.created - a.created));
     const one = account.charges.find((c) => pathname === `/v1/charges/${c.id}`);
     return one ?? Response.json({ error: { code: "resource_missing" } }, { status: 404 });
   });
-  const run = runner(stripe({ fetch }));
+  const run = runner(stripe({ fetch, ...limits }));
   return { account, calls, stop, answer: (f: typeof special) => void (special = f), collect: (now = NOON, more: any = {}) => run(now, { secrets, ...more }) };
 }
+/** The days that are not 0. */
+const revenueByDay = (sent: Collected) => Object.fromEntries(doc(sent, "stripe.by_day").days.filter((d: any) => d.revenue).map((d: any) => [d.date, d.revenue]));
 const mrrOf = async (...subs: Sub[]) => {
   const sent = await machine({ subs }).collect();
   return sent.problem ? sent.problem.state : points(sent)["stripe.mrr"];
@@ -76,6 +81,7 @@ test("recurring revenue, active subscriptions, revenue and the split by product,
     { key: "stripe.active_subscriptions", type: "series", unit: "count", label: "Active subscriptions", intervalSec: 3600 },
     { key: "stripe.revenue", type: "series", unit: "usd", label: "Revenue", intervalSec: 3600 },
     { key: "stripe.by_product", type: "latest", label: "Recurring revenue by product", intervalSec: 3600 },
+    { key: "stripe.by_day", type: "latest", label: "Revenue per day", intervalSec: 3600 },
   ]);
   expect(first.points).toEqual([
     { key: "stripe.active_subscriptions", ts: NOON, value: 3 },
@@ -136,7 +142,8 @@ test("a subscription that cannot be worked out: no recurring revenue is sent, an
   for (const one of unclear) expect(await mrrOf(one)).toBe("error");
   const sent = await machine({ subs: [sub([itemOf(price(1900))]), unclear[0], unclear[1]], charges: [charge(NOON - MIN, 1900)] }).collect();
   expect(points(sent)).toEqual({ "stripe.active_subscriptions": 3, "stripe.revenue": 19 });
-  expect(sent.snapshots).toEqual([]);
+  expect(sent.snapshots!.map(({ key }) => key)).toEqual(["stripe.by_day"]);
+  expect(revenueByDay(sent)).toEqual({ "2026-12-23": 19 });
   expect(sent.problem!.message).toContain("2 subscriptions");
 });
 
@@ -324,4 +331,149 @@ test("a rate limit, a broken answer, a failed page and no network are errors, an
 test("a key for Stripe's test data is named as such", async () => {
   const sent = await machine().collect(NOON, { secrets: { STRIPE_KEY: "rk_test_made_up" } });
   expect(sent.note).toContain("test data");
+});
+
+// --- Revenue per day ---
+
+test("revenue per day has 30 days from the first run, in the time zone of the Stripe account, with the rules of revenue", async () => {
+  const midnight = NOON - 7 * HOUR; // in New York
+  const { collect, calls } = machine({
+    charges: [
+      charge(NOON - 5 * MIN, 1900), charge(midnight, 100), charge(midnight - 1, 250), charge(midnight - 29 * DAY, 4000),
+      charge(midnight - 29 * DAY - 1, 77_700), // day 31
+      charge(NOON - 3 * DAY, 500, { refunded: true }),
+      charge(NOON - 3 * DAY, 600, { amount_captured: 450 }),
+      charge(NOON - 3 * DAY, 9900, { status: "failed", captured: false, amount_captured: 0 }),
+      charge(NOON - 3 * DAY, 9900, { status: "pending", captured: false, amount_captured: 0 }),
+      charge(NOON - 3 * DAY, 9900, { captured: false, amount_captured: 0 }),
+      charge(NOON + 5 * MIN, 8800), // of an hour that is not over
+    ],
+  });
+  const sent = await collect(NOON + 10 * MIN);
+  const { currency, days } = doc(sent, "stripe.by_day");
+  expect(currency).toBe("usd");
+  expect(days).toHaveLength(30);
+  expect([days[0], days[1], days[29]]).toEqual([{ date: "2026-11-24", revenue: 40 }, { date: "2026-11-25", revenue: 0 }, { date: "2026-12-23", revenue: 20 }]);
+  expect(revenueByDay(sent)).toEqual({ "2026-11-24": 40, "2026-12-20": 9.5, "2026-12-22": 2.5, "2026-12-23": 20 });
+  expect(sent.note).toBeUndefined();
+  // What was read once is not read again.
+  const before = calls.length;
+  const next = await collect(NOON + HOUR);
+  expect(revenueByDay(next)["2026-12-23"]).toBe(108);
+  expect(calls.slice(before).filter((c) => c.url.pathname === "/v1/charges")).toHaveLength(1);
+});
+
+test("revenue per day goes on for days, also over a clock change and after failed runs, and is the sum of the hours", async () => {
+  const start = Date.UTC(2026, 9, 31, 12) / 1000; // New York turns the clock back on Nov 1
+  const { collect, account, answer } = machine();
+  await collect(start);
+  const sum: Record<string, number> = {};
+  let last: any;
+  for (let i = 1; i <= 80; i++) {
+    account.charges.push(charge(start + i * HOUR - 7 * MIN, i));
+    answer(() => (i % 9 === 0 ? new Response("", { status: 503 }) : undefined));
+    if (i % 9 === 0) {
+      await problem(collect(start + i * HOUR));
+      continue;
+    }
+    last = await collect(start + i * HOUR);
+    for (const [ts, value] of revenueOf(last)) {
+      const date = new Date(ts * 1000).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+      sum[date] = Number(((sum[date] ?? 0) + value).toFixed(2));
+    }
+  }
+  expect(revenueByDay(last)).toEqual(sum);
+  expect(Object.keys(sum)).toEqual(["2026-10-31", "2026-11-01", "2026-11-02", "2026-11-03"]);
+  const days = doc(await collect(start + 45 * DAY), "stripe.by_day").days;
+  expect([days.length, days[0].date, days[29].date]).toEqual([30, "2026-11-16", "2026-12-15"]);
+});
+
+test("revenue per day: a payment that takes days counts once, on the day it has worked, also after a new pairing", async () => {
+  const pending = { status: "pending", captured: false, amount_captured: 0 };
+  const [debit, second] = [charge(NOON - MIN, 700, pending), charge(NOON - 2 * MIN, 900, pending)];
+  const { collect } = machine({ charges: [debit, second, charge(NOON - 2 * DAY, 100)] });
+  expect(revenueByDay(await collect(NOON))).toEqual({ "2026-12-21": 1 });
+  Object.assign(debit, { status: "succeeded", captured: true, amount_captured: 700 });
+  expect(revenueByDay(await collect(NOON + DAY))).toEqual({ "2026-12-21": 1, "2026-12-24": 7 });
+  Object.assign(second, { status: "succeeded", captured: true, amount_captured: 900 });
+  // Paired again: all days are read again, so the first one is now on the day it was made. The second one counts now.
+  const again = await collect(NOON + 2 * DAY, { since: undefined });
+  expect(revenueByDay(again)).toEqual({ "2026-12-21": 1, "2026-12-23": 7, "2026-12-25": 9 });
+  expect(revenueByDay(await collect(NOON + 2 * DAY + HOUR))).toEqual(revenueByDay(again));
+});
+
+test("revenue per day of very many payments: bounded calls per run, only complete days, and a note until all are there", async () => {
+  // 30 payments of 1 dollar in each day, so 900: nine pages. Two pages are read per run.
+  const charges = Array.from({ length: 900 }, (_, i) => charge(NOON - HOUR - 1 - Math.floor((i * DAY) / 30), 100));
+  const { collect, calls } = machine({ charges, pages: 2 });
+  const lengths: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const before = calls.length;
+    const sent = await collect(NOON + i * HOUR);
+    const { days } = doc(sent, "stripe.by_day");
+    lengths.push(days.length);
+    expect(calls.slice(before).filter((c) => c.url.pathname === "/v1/charges").length).toBeLessThanOrEqual(3);
+    // Today has the 6 hours since midnight, and every other day is whole.
+    expect(days.slice(0, -1).filter((d: any) => d.revenue !== 30 && d.date !== "2026-11-24")).toEqual([]);
+    expect(days.at(-1).date).toBe("2026-12-23");
+    if (i < 4) expect(sent.note).toContain(`${days.length} of 30 days`);
+    else expect(sent.note).toBeUndefined();
+  }
+  expect(lengths.slice(0, 4).every((n, i) => n < 30 && (!i || n > lengths[i - 1]))).toBe(true);
+  expect(lengths[4]).toBe(30);
+  // The time limit is another end: one page, then stop.
+  const slow = machine({ charges, seconds: 0 });
+  await slow.collect(NOON);
+  expect(slow.calls.filter((c) => c.url.pathname === "/v1/charges")).toHaveLength(2);
+  // A page that fails: the days before it stay, the other numbers are sent, and the next run goes on.
+  const { collect: other, answer: fail } = machine({ charges });
+  fail(({ url }) => (url.searchParams.has("starting_after") ? Response.json({ error: {} }, { status: 429 }) : undefined));
+  const first = await other(NOON);
+  expect(doc(first, "stripe.by_day").days).toHaveLength(4);
+  expect(points(first)["stripe.active_subscriptions"]).toBe(0);
+  fail(() => undefined);
+  expect(doc(await other(NOON + HOUR), "stripe.by_day").days).toHaveLength(30);
+});
+
+test("revenue per day: no document while not even today is complete", async () => {
+  const { collect } = machine({ charges: Array.from({ length: 500 }, (_, i) => charge(NOON - HOUR - 1 - i, 100)), pages: 1 });
+  const sent = await collect(NOON);
+  expect(doc(sent, "stripe.by_day")).toBeUndefined();
+  expect(sent.note).toContain("0 of 30 days");
+});
+
+test("revenue per day never mixes two accounts, the test data with real payments, or two time zones", async () => {
+  const { collect, account } = machine({ charges: [charge(NOON - 20 * MIN, 100), charge(NOON - 5 * DAY, 200)] });
+  expect(revenueByDay(await collect(NOON))).toEqual({ "2026-12-18": 2, "2026-12-23": 1 });
+  // The key of another account within the same hour.
+  Object.assign(account, { id: "acct_other", charges: [charge(NOON - 10 * MIN, 5000), charge(NOON - 4 * DAY, 6000)] });
+  expect(revenueByDay(await collect(NOON + 5 * MIN))).toEqual({ "2026-12-19": 60, "2026-12-23": 50 });
+  expect(revenueByDay(await collect(NOON + HOUR))).toEqual({ "2026-12-19": 60, "2026-12-23": 50 });
+  Object.assign(account, { charges: [charge(NOON - 3 * DAY, 300)] });
+  expect(revenueByDay(await collect(NOON + 2 * HOUR, { secrets: { STRIPE_KEY: "rk_test_made_up" } }))).toEqual({ "2026-12-20": 3 });
+  account.timezone = "Asia/Tokyo";
+  account.charges = [charge(Date.UTC(2026, 11, 20, 15) / 1000, 300)];
+  expect(revenueByDay(await collect(NOON + 3 * HOUR, { secrets: { STRIPE_KEY: "rk_test_made_up" } }))).toEqual({ "2026-12-21": 3 });
+});
+
+test("revenue per day: a run that fails after its payments were read counts nothing twice", async () => {
+  const debit = charge(NOON - MIN, 5000, { status: "pending", captured: false, amount_captured: 0 });
+  const { collect, account, answer } = machine({ charges: [charge(NOON - MIN, 100), debit] });
+  await collect(NOON);
+  await collect(NOON + HOUR);
+  account.charges.push(charge(NOON + HOUR + MIN, 200));
+  // It asks for the waiting payment after the list.
+  answer(({ url }) => (url.pathname === `/v1/charges/${debit.id}` ? new Response("", { status: 503 }) : undefined));
+  await problem(collect(NOON + 2 * HOUR));
+  answer(() => undefined);
+  expect(revenueByDay(await collect(NOON + 3 * HOUR))).toEqual({ "2026-12-23": 3 });
+});
+
+test("revenue per day: another currency is named for as long as it is missing in a day, and without a time zone it is that of the machine", async () => {
+  const { collect } = machine({ timezone: undefined, charges: [charge(NOON - 20 * DAY, 100, { currency: "eur" }), charge(NOON - 2 * DAY, 100)] });
+  const sent = await collect(NOON);
+  const here = new Date((NOON - 2 * DAY) * 1000).toLocaleDateString("en-CA");
+  expect(revenueByDay(sent)).toEqual({ [here]: 1 });
+  expect(sent.note).toContain("USD");
+  expect((await collect(NOON + HOUR)).note).toContain("USD");
 });

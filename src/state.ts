@@ -14,7 +14,7 @@ const LOG_BYTES = 1024 * 1024;
 export type SourceSettings = { on: boolean; onSeq: number; content: boolean; options?: unknown };
 export type Config = {
   server: string;
-  device?: { id: string; name: string; email: string };
+  device?: { id: string; name: string; email: string; accountId?: string };
   sources: Record<string, SourceSettings>;
 };
 /** `device` is the one they were made for. `deep` is for the second program on a Mac, from M4. */
@@ -41,10 +41,19 @@ export type SourceRun = {
   blockedSeq?: number;
   memory?: unknown;
 };
+
+/**
+ * Whose board this machine sends to. Nothing that was collected or allowed for one account goes to another one, also not to
+ * one that was made again with the same address. Without its id (paired before 0.1.1) each pairing counts as another account.
+ */
+export const accountOf = ({ server, device }: Config) => device && `${device.email} (${device.accountId ?? device.id}) at ${server}`;
+
 export type RunState = {
   pid?: number;
   /** The device that the rest is about. */
   device?: string;
+  /** Its account, see accountOf. Missing when version 0.1.0 wrote this file. */
+  account?: string;
   /** The server does not know this device any more. */
   removed?: boolean;
   lastContact?: number;
@@ -124,6 +133,9 @@ export class State {
   forgetItem(id: string) {
     for (const end of ["json", "txt"]) rmSync(join(this.dir, `items/${id}.${end}`), { force: true });
   }
+
+  /** All of them, also what lies there damaged. */
+  forgetItems = () => rmSync(join(this.dir, "items"), { recursive: true, force: true });
 
   /** Does nothing after "vindu uninstall" took the folder away. */
   writeRun(run: RunState) {

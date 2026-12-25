@@ -11,9 +11,9 @@ const FILE = { type: "service_account", client_email: "made-up@example.com", pri
 const LOGIN = "https://oauth2.googleapis.com";
 const DATA = "https://analyticsdata.googleapis.com";
 
-/** Google with made-up visitors: `hours` holds active users under "2026122306" in the property's own time. */
-function machine({ timeZone = "America/New_York", hours = {} as Record<string, number>, today = undefined as string[] | undefined, metadata = {} } = {}) {
-  const property = { timeZone, hours, today };
+/** Google with made-up visitors, in the property's own time: `hours` holds active users under "2026122306", `days` active users, sessions and page views under "20261223". */
+function machine({ timeZone = "America/New_York", hours = {} as Record<string, number>, days = {} as Record<string, string[]>, metadata = {} } = {}) {
+  const property = { timeZone, hours, days };
   let at = NOON;
   let special: (call: Call) => Response | undefined = () => undefined;
   const { fetch, calls, stop } = provider([LOGIN, DATA], (call) => {
@@ -26,8 +26,12 @@ function machine({ timeZone = "America/New_York", hours = {} as Record<string, n
     }
     if (call.headers.get("authorization") !== "Bearer made-up-token") return Response.json({ error: {} }, { status: 401 });
     const meta = { metadata: { timeZone: property.timeZone, ...metadata } };
-    if (!call.body.dimensions) return { ...meta, ...(property.today && { rows: [{ metricValues: property.today.map((value) => ({ value })) }], rowCount: 1 }) };
-    const days = Number(/^(\d+)daysAgo$/.exec(call.body.dateRanges[0].startDate)![1]);
+    const [{ startDate, endDate }] = call.body.dateRanges;
+    if (call.body.dimensions[0].name === "date") {
+      const rows = Object.entries(property.days).filter(([day]) => day >= startDate.replaceAll("-", "") && day <= endDate.replaceAll("-", "")).map(([day, values]) => ({ dimensionValues: [{ value: day }], metricValues: values.map((value) => ({ value })) }));
+      return { ...meta, ...(rows.length && { rows, rowCount: rows.length }) };
+    }
+    const days = Number(/^(\d+)daysAgo$/.exec(startDate)![1]);
     const start = new Date((at - days * DAY) * 1000).toLocaleDateString("en-CA", { timeZone: property.timeZone }).replaceAll("-", "");
     const all = Object.entries(property.hours).filter(([hour]) => hour.slice(0, 8) >= start).map(([hour, users]) => ({ dimensionValues: [{ value: hour }], metricValues: [{ value: String(users) }] }));
     const from = Number(call.body.offset ?? 0);
@@ -71,17 +75,27 @@ test("every hour since the last run that worked is sent, as far back as the serv
 });
 
 test("active users of an hour that Google has finished and today so far, only with calls on the list", async () => {
-  const { collect, calls } = machine({ hours: { "2026122223": 4, "2026122300": 9, "2026122301": 2 }, today: ["41", "57", "160"] });
+  const { collect, calls } = machine({ hours: { "2026122223": 4, "2026122300": 9, "2026122301": 2 }, days: { "20261123": ["7", "7", "7"], "20261124": ["1", "2", "3"], "20261222": ["80", "99", "300"], "20261223": ["41", "57", "160"] } });
   const sent = await collect(NOON + 5 * MIN); // 7:05 in New York
   expect(sent.definitions).toEqual([
     { key: "analytics.active_users", type: "series", unit: "count", label: "Active users per hour, 6 hours behind", intervalSec: 10_800 },
     { key: "analytics.today", type: "latest", label: "Visitors today", intervalSec: 3600 },
+    { key: "analytics.by_day", type: "latest", label: "Visitors, sessions and page views per day", intervalSec: 3600 },
   ]);
   expect(sent.points).toEqual([{ key: "analytics.active_users", ts: NOON - 7 * HOUR, value: 9 }]);
   expect(doc(sent, "analytics.today")).toEqual({ date: "2026-12-23", time_zone: "America/New_York", active_users: 41, sessions: 57, page_views: 160 });
+  const { days } = doc(sent, "analytics.by_day");
+  expect(days).toHaveLength(30);
+  expect([days[0], days[1], days[28], days[29]]).toEqual([
+    { date: "2026-11-24", visitors: 1, sessions: 2, page_views: 3 },
+    { date: "2026-11-25", visitors: 0, sessions: 0, page_views: 0 },
+    { date: "2026-12-22", visitors: 80, sessions: 99, page_views: 300 },
+    { date: "2026-12-23", visitors: 41, sessions: 57, page_views: 160 },
+  ]);
+  expect(calls).toHaveLength(3); // the sign-in and one report each
   expectListed("Google Analytics", calls);
   expect(calls.at(-1)!.url.href).toBe(`${DATA}/v1beta/properties/123456:runReport`);
-  expect(calls.at(-1)!.body).toMatchObject({ dateRanges: [{ startDate: "2026-12-23", endDate: "2026-12-23" }] });
+  expect(calls.at(-1)!.body).toMatchObject({ dateRanges: [{ startDate: "2026-11-24", endDate: "2026-12-23" }] });
   expect(JSON.stringify(sent)).not.toMatch(/made-up|123456/);
 });
 
@@ -119,6 +133,7 @@ test("an empty property sends zeros", async () => {
   const sent = await machine().collect();
   expect(points(sent)).toEqual({ "analytics.active_users": 0 });
   expect(doc(sent, "analytics.today")).toMatchObject({ active_users: 0, sessions: 0, page_views: 0 });
+  expect(doc(sent, "analytics.by_day").days).toEqual(Array.from({ length: 30 }, () => ({ date: expect.any(String), visitors: 0, sessions: 0, page_views: 0 })));
   expect(sent.note).toBeUndefined();
 });
 
@@ -126,7 +141,7 @@ test("a report with more than one page is read to its end, and one that stops ea
   const hours = Object.fromEntries(Array.from({ length: 48 }, (_, i) => [`202612${22 + Math.floor(i / 24)}${String(i % 24).padStart(2, "0")}`, i]));
   const { collect, calls, answer } = machine({ hours });
   expect(points(await collect(NOON + 17 * HOUR))["analytics.active_users"]).toBe(41); // midnight in New York: the hour from 5 PM
-  expect(calls.filter((c) => c.body.dimensions).map((c) => Number(c.body.offset ?? 0))).toEqual([0, 20, 40]);
+  expect(calls.filter((c) => c.body.dimensions?.[0].name === "dateHour").map((c) => Number(c.body.offset ?? 0))).toEqual([0, 20, 40]);
   answer(({ body }) => (body.dimensions && body.offset ? Response.json({ metadata: { timeZone: "UTC" }, rowCount: 48 }) : undefined));
   expect((await problem(collect(NOON))).state).toBe("error");
   answer(({ body }) => (body.dimensions && body.offset ? new Response("", { status: 503 }) : undefined));
@@ -168,7 +183,7 @@ test("a rate limit, a broken answer and no network are errors, and no number is 
     ["understand", ({ url }) => url.origin === DATA, () => Response.json({ rows: [] })],
     ["understand", ({ url }) => url.origin === DATA, () => Response.json({ metadata: { timeZone: "Nowhere/Else" } })],
     ["understand", ({ body }) => !!body.dimensions, () => Response.json({ metadata: { timeZone: "America/New_York" }, rowCount: 1, rows: [{ dimensionValues: [{ value: "2026122300" }], metricValues: [{ value: "many" }] }] })],
-    ["understand", ({ url, body }) => url.origin === DATA && !body.dimensions, () => Response.json({ metadata: {}, rowCount: 1, rows: [{ metricValues: [{ value: "3" }] }] })],
+    ["understand", ({ url, body }) => url.origin === DATA && body.dimensions[0].name === "date", () => Response.json({ metadata: {}, rowCount: 1, rows: [{ metricValues: [{ value: "3" }] }] })],
   ];
   for (const [text, which, answerWith] of broken) {
     answer((call) => (which(call) ? answerWith() : undefined));

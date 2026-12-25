@@ -11,7 +11,7 @@ const cpu = (busy: number, idle: number): CpuInfo => ({ model: "Made-up", speed:
 const readings = (...list: [number, number][]) => () => [cpu(...(list.length > 1 ? list.shift()! : list[0]))];
 
 const VM_STAT = `Mach Virtual Memory Statistics: (page size of ${PAGE} bytes)
-Pages free:                                10000.
+Pages free:                              1327152.
 Pages active:                             200000.
 Pages inactive:                           300000.
 Pages speculative:                          5000.
@@ -67,6 +67,12 @@ test("CPU is the change between two readings: the first run waits a second, late
   expect(waits).toEqual([1000]);
 });
 
+test("CPU stays between 0 and 100 when a busy Mac counts its idle time back a little", async () => {
+  const run = runner(machine(mac({ cpus: readings([100, 100], [220, 80], [210, 190]) })));
+  expect(points(await run(NOON))["machine.cpu_pct"]).toBe(100);
+  expect(points(await run(NOON + 60))["machine.cpu_pct"]).toBe(0);
+});
+
 test("macOS: files kept in memory do not count as in use", async () => {
   const result = await runner(machine(mac()))(NOON);
   const used = (220000 - 20000 + 100000 + 50000) * PAGE;
@@ -120,6 +126,14 @@ test("a Linux system without systemd sends the rest and says why", async () => {
   expect(result.note).toContain("systemd");
 });
 
+test("memory in use is right on a Mac that counts too many anonymous pages", async () => {
+  const used = async (text: string) => points(await runner(machine(mac(madeUp({ "/usr/bin/vm_stat": text, "/bin/launchctl list": LAUNCHCTL }))))(NOON))["machine.mem_used_bytes"];
+  // As seen after four days: 2.8 million more than there are, in these three lines
+  const wrong = VM_STAT.replace("  200000.", " 1600000.").replace("  300000.", " 1700000.").replace("  220000.", " 3020000.");
+  expect(await used(VM_STAT)).toBe(350_000 * PAGE);
+  expect(await used(wrong)).toBe(350_000 * PAGE);
+});
+
 test("memory that cannot be read is an error, not a zero", async () => {
   const problem = await runner(machine(mac(madeUp({ "/usr/bin/vm_stat": "something new", "/bin/launchctl list": LAUNCHCTL }))))(NOON).catch((e) => e);
   expect(problem).toMatchObject({ state: "error", message: expect.stringContaining("memory") });
@@ -132,8 +146,10 @@ test("this machine: every number is there and makes sense", async () => {
     expect(got[key]).toBeLessThanOrEqual(100);
   }
   expect(Math.abs(got["machine.mem_total_bytes"] - totalmem())).toBeLessThan(GB);
-  const df = Bun.spawnSync(["df", "-Pk", homedir()]).stdout.toString().split("\n")[1];
-  expect(Math.abs(got["machine.disk_pct"] - Number(/(\d+)%/.exec(df)![1]))).toBeLessThanOrEqual(1.5); // df rounds up
+  // Sizes in blocks: all, in use, free. A Mac has several volumes on one disk: df gives the use of one of them, and what is free on the disk.
+  const [, all, inUse, free] = Bun.spawnSync(["df", "-Pk", homedir()]).stdout.toString().split("\n")[1].split(/ +/).map(Number);
+  const used = process.platform === "darwin" ? all - free : inUse;
+  expect(Math.abs(got["machine.disk_pct"] - (100 * used) / (used + free))).toBeLessThanOrEqual(1.5);
 });
 
 test("a long service name is not cut within an emoji", async () => {

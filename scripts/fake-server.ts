@@ -7,6 +7,7 @@ import { realClock, type Clock } from "../src/schedule";
 
 export const FAKE = {
   deviceId: "device-1",
+  accountId: "account-1",
   name: "studio",
   email: "owner@example.com",
   main: TOKEN_PREFIXES.device + "m".repeat(43),
@@ -22,7 +23,7 @@ export class FakeServer {
   /** Answers of pair/status, in order. The last one stays. */
   pairing: unknown[] = [
     { status: "pending" },
-    { status: "confirmed", deviceId: FAKE.deviceId, name: FAKE.name, email: FAKE.email, tokens: { main: FAKE.main, deep: FAKE.deep } },
+    { status: "confirmed", deviceId: FAKE.deviceId, name: FAKE.name, email: FAKE.email, accountId: FAKE.accountId, tokens: { main: FAKE.main, deep: FAKE.deep } },
   ];
   expiresInSec = 600;
   /** Those that wait or are approved. A test puts them in. */

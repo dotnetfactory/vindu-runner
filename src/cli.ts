@@ -1,7 +1,7 @@
 // The vindu command. "vindu run" and "vindu service" are for the system and the installer, so the help leaves them out.
-import { dlopen, FFIType as T, type Pointer } from "bun:ffi";
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, hostname, uptime } from "node:os";
+import { dlopen, FFIType as T, read, type Pointer } from "bun:ffi";
+import { existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants, homedir, hostname, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
@@ -15,7 +15,7 @@ import { isShipped, sandbox as realSandbox, type Sandbox } from "./sandbox";
 import { realClock } from "./schedule";
 import { sources as builtIn, type Source } from "./sources";
 import { personalOn } from "./sources/notice";
-import { DEFAULT_SERVER, isBlocked, report, State, type Config, type RunState, type SourceSettings } from "./state";
+import { accountOf, DEFAULT_SERVER, isBlocked, report, State, type Config, type RunState, type SourceSettings } from "./state";
 
 const ITEMS_HELP = `
   vindu approve [<name>]              Read what AI wrote for this machine, and say yes or no
@@ -26,7 +26,8 @@ const CONTENT_HELP = `
   vindu content off <name>            Send only numbers again`;
 const HELP = `vindu ${RUNNER_VERSION}: sends numbers from this machine to your board
 
-  vindu pair                          Connect this machine to your board
+  vindu pair                          Connect this machine to your board. With another
+                                      account than before, everything is turned off first
   vindu preview [<name> [options]]    Show what would be sent, without sending it. Works before you connect
   vindu status                        What is on, the last contact and the last error
   vindu source on <name> [options]    Send a source to the board
@@ -118,22 +119,42 @@ async function pair(state: State, sources: Source[], args: string[]) {
     if (answer?.status === "expired" || !(Date.now() <= end)) throw new Error("That code has expired. Type `vindu pair` to get a new one.");
     if (answer?.status === "confirmed") done = answer;
   }
-  const { deviceId, name, email, tokens } = done;
+  const { deviceId, name, email, accountId, tokens } = done;
   if (!isName(name) || !String(tokens?.main).startsWith(TOKEN_PREFIXES.device)) throw new Error("vindu sent an answer this version does not know. Check for a newer version of the runner.");
 
-  // Tokens first: the service takes a new device id in the settings as the sign to start again.
-  state.writeTokens({ device: deviceId, main: tokens.main, deep: tokens.deep });
   const old = state.config();
-  const config: Config = { ...old, server, device: { id: deviceId, name, email: plain(email) } };
-  if (!old.device) firstSources(config, sources); // pairing again leaves every source as it was
-  state.writeConfig(config);
-
+  const config: Config = { ...old, server, device: { id: deviceId, name, email: plain(email), accountId } };
   const now = state.run();
+  const isOther = accountOf(old) !== accountOf(config);
+  const wasOn = old.device && isOther ? Object.keys(old.sources).filter((name) => old.sources[name].on && !isBlocked(name, old, now)) : [];
+  const yeses = isOther ? state.itemRecords().filter((r) => r.state === "approved").map((r) => r.name) : [];
+  // A yes was for the board it was given for. With the same account and server everything stays as it was.
+  if (isOther) state.forgetItems();
+  if (!old.device) firstSources(config, sources);
+  else if (isOther) config.sources = Object.fromEntries(Object.entries(old.sources).map(([name, { onSeq }]) => [name, { on: false, onSeq, content: false }]));
+  // The settings last and in one step: they hold the account and what is on, and the new tokens count only together with them (tokensOf).
+  state.writeTokens({ device: deviceId, main: tokens.main, deep: tokens.deep });
+  state.writeConfig(config);
+  // Again: `vindu approve`, open in another window, can have stored one before it saw the new settings (see decide in items.ts)
+  if (isOther) state.forgetItems();
+
   const isOn = (source: Source) => config.sources[source.name]?.on && !isBlocked(source.name, config, now);
   say(`Connected as ${name} to the board of ${config.device!.email}.`);
+  if (old.device && isOther) {
+    say(`Before, this machine was connected to the board of ${old.device.email} at ${old.server}. This is another account, or one of which vindu cannot tell that it is the same. So everything was turned off, and nothing that was collected for the other board goes to this one. What the other board has stays there.`);
+    say(`Turned off: ${wasOn.join(", ") || "nothing was on"}. To turn one on for this board, type its line below.`);
+  }
+  if (yeses.length) say(`Deleted here: ${yeses.join(", ")}. You approved ${yeses.length === 1 ? "it" : "them"} for the other board. To see what this one asks for: vindu approve`);
   const collectors = activeItems(state).filter(({ kind }) => kind === "collector").map(({ name }) => name); // they go on too
   say(`Turned on: ${[...sources.filter(isOn).map((s) => s.name), ...collectors].join(", ") || "nothing yet"}. Nothing else is sent until you type it here.`);
-  for (const source of sources) if (!isOn(source)) say(`  ${source.usage}`);
+  for (const source of sources) {
+    if (isOn(source)) continue;
+    say(`  ${source.usage}`);
+    if (!wasOn.includes(source.name)) continue;
+    const { options, content } = old.sources[source.name];
+    for (const line of source.describe?.(options) ?? []) say(`      before: ${plain(line)}`);
+    if (content) say(`      before: with text. For that also: vindu content on ${source.name}`);
+  }
   for (const name of collectors) say(`You approved ${name} before, and that counts for this board too. To stop it: vindu remove ${name}`);
 }
 
@@ -226,9 +247,10 @@ async function setSecret(state: State, name: string) {
 }
 
 function typeHidden(question: string): Promise<string> {
-  process.stdout.write(question);
   const nowhere = new Writable({ write: (_chunk, _encoding, done) => done() });
   const input = createInterface({ input: process.stdin, output: nowhere, terminal: true });
+  // Only now: until here the terminal itself shows what is typed
+  process.stdout.write(question);
   return new Promise((resolve, reject) => {
     const end = (settle: () => void) => {
       input.close();
@@ -406,29 +428,77 @@ function isRunning(state: State, pid?: number) {
 // --- The system service ---
 
 async function uninstall(state: State): Promise<number> {
+  const own = fileOf(process.execPath);
+  const installed = otherInstalled(own);
+  if (installed) {
+    console.error(`Another copy of vindu is installed on this machine: ${installed}\nIt uses the same settings, tokens and keys, so nothing was changed. To remove that one, type: ~/.local/bin/vindu uninstall\nTo remove only this copy, delete it by hand.`);
+    return 1;
+  }
   if (!confirm("Remove the runner, its settings, tokens and keys from this machine?")) {
     say("Nothing was changed.");
     return 1;
   }
-  let code = 0;
+  if (!(await lockHome())) {
+    console.error("vindu is being installed on this machine in another window, or removed there, so nothing was changed. Try again when that is done.");
+    return 1;
+  }
+  // The installer can have worked in another window while the question stood there
+  const late = otherInstalled(own);
+  if (late) {
+    console.error(`Another copy of vindu was installed on this machine just now: ${late}\nIt uses the same settings, tokens and keys, so nothing was changed. To remove it too, type: ~/.local/bin/vindu uninstall`);
+    return 1;
+  }
+  const other = otherCopy();
+  if (other) {
+    console.error(`Another copy of vindu runs on this Mac: ${other}\nIt uses the same settings, tokens and keys, so nothing was changed. To remove only this copy, move it to the Trash in Finder.`);
+    return 1;
+  }
+  let failed = "";
   let folders = process.platform === "darwin";
   try {
     folders = DEEP_SOURCES.some((name) => Object.hasOwn(state.config().sources, name));
   } catch {} // a damaged file must not stop this
   try {
     service("remove");
+  } catch (error) {
+    if (error instanceof OtherCopy) throw error;
+    failed = (error as Error).message;
+  }
+  // And while the service ended, which can take some seconds
+  const newer = otherInstalled(own) ?? otherCopy();
+  if (newer) throw new OtherCopy(`Another copy of vindu was installed while this one was being removed: ${newer}\nThe settings, tokens and keys were kept. The service may be off now. To turn it on, type: ~/.local/bin/vindu service on`);
+  if (!failed) try {
     // Only when its service is gone. Otherwise the system would try to start nothing, and a second try needs the program.
     rmSync(join(homedir(), ".local/bin/vindu"), { force: true });
     removeApps();
   } catch (error) {
-    code = 1;
-    console.error(`vindu is not fully removed: ${(error as Error).message}`);
+    failed = (error as Error).message;
   }
+  if (failed) console.error(`vindu is not fully removed: ${failed}`);
   state.remove();
   say(`Settings, tokens and keys are deleted. Data already sent stays on the board until you delete its sources there. Remove the machine there too, under Settings, Machines.`);
   if (folders) say("The folders you allowed for VinduPersonal stay on the list of macOS. Remove them by hand: System Settings, Privacy & Security, Files & Folders.");
   if (process.platform === "linux") say("This account may still run programs while nobody is signed in (lingering), because other programs may need that. To turn it off: loginctl disable-linger");
-  return code;
+  return failed ? 1 : 0;
+}
+
+/**
+ * Keeps install.sh out until this program ends, and waits some seconds for one that works already. False: it still works.
+ * The lock is on the home folder itself, as in install.sh: it leaves no file, and the system frees it, also after a crash.
+ */
+async function lockHome(): Promise<boolean> {
+  const isMac = process.platform === "darwin";
+  const { flock } = dlopen(isMac ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", { flock: { args: [T.i32, T.i32], returns: T.i32 } }).symbols;
+  const errno = isMac
+    ? dlopen("/usr/lib/libSystem.B.dylib", { __error: { args: [], returns: T.ptr } }).symbols.__error
+    : dlopen("libc.so.6", { __errno_location: { args: [], returns: T.ptr } }).symbols.__errno_location;
+  const home = openSync(homedir(), "r");
+  for (const end = Date.now() + 5000; ; await realClock.sleep(100)) {
+    if (flock(home, 2 | 4) === 0) return true; // LOCK_EX | LOCK_NB
+    // shortcut: a home folder that knows no locks, as some on a network, is no reason to stop. Then nothing keeps the two apart
+    if (read.i32(errno()!) !== constants.errno.EAGAIN) return true;
+    if (Date.now() > end) return false;
+  }
 }
 
 /** On a Mac, the app this program is in and the one for the personal sources beside it. Nothing when it does not run from the app. */
@@ -510,18 +580,84 @@ function loginItem(action: ServiceAction): string {
   if (!agent) throw new Error("macOS gave no login item.");
   const now = () => ["not registered", "enabled", "requires approval", "not found"][Number(number(agent, sel(c("status"))))];
 
+  if (action === "status") return now();
   const register = action === "on";
+  // For macOS every copy of the app is the same one, and "off" from any of them ends the one that runs.
+  const other = register ? undefined : (otherInstalled() ?? otherCopy());
+  if (other && action === "remove") throw new OtherCopy(`Another copy of vindu is in use on this Mac: ${other}\nIt uses the same settings, tokens and keys, so nothing was changed.`);
+  if (other) {
+    say(`Another copy of vindu is in use on this Mac and was left alone: ${other}`);
+    return now();
+  }
   // Off and not there are the same. Asking macOS to unregister something it does not know is an error.
-  if (action === "status" || (!register && !["enabled", "requires approval"].includes(now()))) return now();
+  const isGone = () => !register && !["enabled", "requires approval"].includes(now());
+  if (isGone()) return endProgram(), now();
   const error = new BigInt64Array(1);
   const done = yes(agent, sel(c(register ? "registerAndReturnError:" : "unregisterAndReturnError:")), error as unknown as Pointer);
   if (register && now() === "requires approval") throw new Error("macOS does not start vindu at login, because that is switched off. Turn it on in System Settings, General, Login Items & Extensions.");
+  // Seen once in 61 times on macOS 27.3: it removed the login item, called that error 1 and left the program running.
+  if (!done && isGone()) return endProgram(), now();
   // Apple's header calls adding what is there already an error. macOS 27.3 says yes to it.
   if (!done && !(register && now() === "enabled")) {
     const code = error[0] ? Number(number(Number(error[0]) as Pointer, sel(c("code")))) : "unknown";
     throw new Error(`macOS refused to ${register ? "add" : "remove"} the login item (error ${code}). It is ${now()}.`);
   }
   return now();
+}
+
+const JOB = `gui/${process.getuid!()}/day.vindu.runner`;
+const launchctl = (action: "print" | "bootout") => Bun.spawnSync(["launchctl", action, JOB]);
+
+/** On a Mac, the file of a program that runs, without links. Undefined when that file is gone. */
+function programOf(pid: number): string | undefined {
+  const path = Buffer.alloc(4096);
+  const { proc_pidpath } = dlopen("/usr/lib/libSystem.B.dylib", { proc_pidpath: { args: [T.i32, T.ptr, T.u32], returns: T.i32 } }).symbols;
+  const length = proc_pidpath(pid, path, path.length);
+  return length > 0 ? path.toString("utf8", 0, length) : undefined;
+}
+
+/** The file that the service of vindu runs now. macOS has one service of this name for the whole account, so it can be of another copy. */
+function runningProgram(): string | undefined {
+  const pid = /^\tpid = (\d+)$/m.exec(launchctl("print").stdout.toString())?.[1];
+  return pid ? programOf(Number(pid)) : undefined;
+}
+
+/** For "uninstall": the other copy uses the same ~/.vindu, so nothing in there may be deleted. */
+class OtherCopy extends Error {}
+
+// Only "not there" counts as no copy. Any other error ends the command before it changes anything.
+const fileOf = (path: string) => statSync(path, { bigint: true, throwIfNoEntry: false });
+const isSame = (a: ReturnType<typeof fileOf>, b: ReturnType<typeof fileOf>) => a?.ino === b?.ino && a?.dev === b?.dev;
+
+/** The program that ~/.local/bin/vindu leads to when that is not this one. install.sh makes that command, so it names the installed copy also while that one does not run.
+ * With `own`, this program as it was some time ago, it also finds an update that put another file in the same place. */
+function otherInstalled(own = fileOf(process.execPath)): string | undefined {
+  if (!isSame(fileOf(process.execPath), own)) return process.execPath;
+  const command = join(homedir(), ".local/bin/vindu");
+  if (!fileOf(command)) return;
+  // On a Mac it is the script of after-install.sh
+  const program = (process.platform === "darwin" && /^#!.+\nexec "(.+)" "\$@"\n/.exec(readFileSync(command, "utf8"))?.[1]) || command;
+  const there = fileOf(program);
+  return there && !isSame(there, own) ? program : undefined;
+}
+
+/** On a Mac, the program of vindu's service when that is not this one. Every copy uses the same ~/.vindu. */
+function otherCopy(): string | undefined {
+  const running = process.platform === "darwin" ? runningProgram() : undefined;
+  return running && running !== programOf(process.pid) ? running : undefined;
+}
+
+/** For this very program when it still runs without its login item. It ends no other one: see loginItem. */
+function endProgram() {
+  const isOwn = () => {
+    const running = runningProgram();
+    return running !== undefined && running === programOf(process.pid);
+  };
+  if (!isOwn()) return;
+  launchctl("bootout");
+  // It answers before the program is gone
+  for (const end = Date.now() + 10_000; isOwn() && Date.now() < end; ) Bun.sleepSync(50);
+  if (isOwn()) throw new Error("macOS did not end the program that still runs. Restart this Mac and try again.");
 }
 
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

@@ -10,7 +10,7 @@ import { repeat, type Clock } from "./schedule";
 import { SourceProblem, type Run, type Source } from "./sources";
 import { NOTICE_SEC, noticeText, notifier, personalOn, type Notify } from "./sources/notice";
 import { runProgram, type RunProgram } from "./sources/program";
-import { isBlocked, report, type Config, type RunState, type Secrets, type SourceRun, type SourceSettings, type State } from "./state";
+import { accountOf, isBlocked, report, type Config, type RunState, type Secrets, type SourceRun, type SourceSettings, type State } from "./state";
 
 const SETTINGS_MS = 2_000;
 /** Sources that run in the same minute share a push. */
@@ -44,16 +44,19 @@ type Paired = Config & { device: NonNullable<Config["device"]> };
 /** One pairing, until the machine is removed (gives true), paired again or uninstalled. */
 async function connected({ state, sources, clock, random, fetch, notify = notifier(), signal, sandbox, program = runProgram }: Parts, config: Paired, token: string, last: RunState, checked: Promise<string | undefined>) {
   const { id } = config.device;
+  const account = accountOf(config);
   const client = new Client(config.server, clock, fetch);
   const queue = new Queue();
   const over = new AbortController();
   const end = () => over.abort();
   signal.addEventListener("abort", end);
 
-  // Another device is another name on the board, maybe another account. What a source remembers stays, and that it was deleted.
-  const known = last.device === id;
-  const now: RunState = known ? last : { noticeAt: last.noticeAt, sources: Object.fromEntries(Object.entries(last.sources).map(([name, { memory, blockedSeq }]) => [name, { memory, blockedSeq }])) };
-  Object.assign(now, { pid: process.pid, device: id, sandbox: undefined });
+  // Another device is another name on the board. What a source remembers stays, and that it was deleted.
+  // Not for another account: what a source remembers can hold numbers that wait to be sent.
+  const isSame = last.account === account;
+  const known = last.device === id && (isSame || last.account === undefined);
+  const now: RunState = known ? last : { noticeAt: last.noticeAt, sources: Object.fromEntries(Object.entries(last.sources).map(([name, { memory, blockedSeq }]) => [name, { memory: isSame ? memory : undefined, blockedSeq }])) };
+  Object.assign(now, { pid: process.pid, device: id, account, sandbox: undefined });
 
   /** `config` as it is in the file, without the collectors. */
   let typed = config;
@@ -100,7 +103,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
     }
     const text = JSON.stringify(fresh);
     if (text === settingsText) return;
-    if (fresh[0].device?.id !== id) return end();
+    if (fresh[0].device?.id !== id || accountOf(fresh[0]) !== account) return end();
     const before = config.sources;
     settingsText = text;
     typed = fresh[0] as Paired;

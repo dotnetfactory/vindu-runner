@@ -7,7 +7,7 @@ import { FAKE, FakeServer } from "../../scripts/fake-server";
 import { DEEP_SOURCES, MAC_SOURCES_SHIPPED } from "../../src/protocol";
 import { macSources } from "../../src/sources/mac";
 import { State } from "../../src/state";
-import { newHome } from "../core/helpers";
+import { newHome, walledOff } from "../core/helpers";
 import { runAt } from "../sources-local/helpers";
 
 setDefaultTimeout(60_000);
@@ -125,7 +125,7 @@ describe("what the runner reports", () => {
     const mail = source("mail");
     expect(await mail.collect(runAt(0))).toEqual({ note: "Not read yet." });
     write("mail", { onSeq: 1, at: 1_798_000_000, state: "on", lastOk: 1_798_000_000 });
-    expect(await mail.collect(runAt(0))).toEqual({ note: expect.stringMatching(/^Last read: \w+ \d+, 202\d at /) });
+    expect(await mail.collect(runAt(0))).toEqual({ note: expect.stringMatching(/^Last read: \w+ \d+, 202\d(,| at) \d+:\d+/) });
     write("mail", { onSeq: 1, at: 1_798_000_000, state: "on", lastOk: 1_798_000_000, refused: "key_limit" });
     expect((await mail.collect(runAt(0))).note).toContain("key_limit");
     const states = { permission_needed: "vindu source on mail", unavailable: "no data", error: "cannot read" };
@@ -135,10 +135,10 @@ describe("what the runner reports", () => {
       await expect(mail.collect(runAt(0))).rejects.toMatchObject({ message: expect.not.stringContaining("Last read") });
       // Since when the numbers on the board stand still.
       write("mail", { onSeq: 1, at: 1_798_000_900, state: is, lastOk: 1_798_000_000 });
-      await expect(mail.collect(runAt(0))).rejects.toMatchObject({ state: is, message: expect.stringMatching(/ Last read: \w+ \d+, 202\d at .+\.$/) });
+      await expect(mail.collect(runAt(0))).rejects.toMatchObject({ state: is, message: expect.stringMatching(/ Last read: \w+ \d+, 202\d(,| at) \d+:\d+.+\.$/) });
     }
     write("mail", { onSeq: 1, at: 1_798_000_900, state: "on", lastOk: 1_798_000_000 });
-    expect((await mail.collect(runAt(0))).note).toMatch(/^Last read: \w+ \d+, 202\d at .+ using its data/);
+    expect((await mail.collect(runAt(0))).note).toMatch(/^Last read: \w+ \d+, 202\d(,| at) \d+:\d+.+ using its data/);
     write("mail", { onSeq: 1, at: 1, state: "on", blocked: true });
     await expect(mail.collect(runAt(0))).rejects.toMatchObject({ state: "off", message: expect.stringContaining("deleted") });
     write("mail", { onSeq: 1, at: 1, state: "<script>" });
@@ -233,8 +233,7 @@ onMac("uninstall", () => {
     for (const used of [true, false]) {
       const { home, state } = machine();
       if (used) state.writeConfig({ ...state.config(), sources: { mail: { on: false, onSeq: 1, content: false } } });
-      // Never the real login item: without its app the program finds none.
-      const child = Bun.spawnSync([process.execPath, join(RUNNER, "src/cli.ts"), "uninstall"], { env: { PATH: process.env.PATH, HOME: home }, stdin: new Blob(["y\n"]) });
+      const child = Bun.spawnSync(walledOff(process.execPath, join(RUNNER, "src/cli.ts"), "uninstall"), { env: { PATH: process.env.PATH, HOME: home }, stdin: new Blob(["y\n"]) });
       expect(child.exitCode).toBe(0);
       expect(child.stdout.toString().includes("Files & Folders")).toBe(used);
     }

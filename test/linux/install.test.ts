@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSyn
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { FakeServer } from "../../scripts/fake-server";
-import { newHome } from "../core/helpers";
+import { LOCK_NOW, lockHeld, newHome } from "../core/helpers";
 
 setDefaultTimeout(30_000);
 
@@ -18,10 +18,10 @@ const PROGRAM = `#!/bin/sh
 echo "vindu $*" >> "$LOG"
 case "$1" in
   --version) [ -z "$BROKEN" ] || exit 1; echo 9.9.9 ;;
-  service) mkdir -p "$HOME/.config/systemd/user"; echo unit > "$HOME/.config/systemd/user/vindu.service"; [ -z "$NO_START" ] ;;
+  service) ${LOCK_NOW} >> "$LOG.lock"; mkdir -p "$HOME/.config/systemd/user"; echo unit > "$HOME/.config/systemd/user/vindu.service"; [ -z "$NO_START" ] ;;
   source) case "$4" in */gone) exit 1 ;; esac ;;
   status) [ -e "$HOME/.vindu/tokens.json" ] && echo "Machine:       studio, on the board of a@example.com" || echo "This machine is not connected to a board. Type \`vindu pair\`." ;;
-  pair) echo "CODE-1234"; [ -z "$NO_PAIR" ] ;;
+  pair) ${LOCK_NOW} >> "$LOG.lock"; echo "CODE-1234"; [ -z "$NO_PAIR" ] ;;
 esac
 `;
 
@@ -37,11 +37,13 @@ function setup(system = "Linux", processor = "aarch64") {
   fake("systemctl", `[ "$2" != show ] || { echo 7; exit; }; echo "systemctl $*" >> "$LOG"; [ -z "$NO_SYSTEMD" ]`);
   fake("sleep", `case $1 in 0*) exec /bin/sleep "$1" ;; esac`); // not the seconds that the installer waits
   fake("loginctl", `echo "loginctl $*" >> "$LOG"\ncase "$1" in show-user) echo "\${LINGER:-no}" ;; *) [ -z "$NO_LINGER" ] ;; esac`);
+  // The real one on Linux. A Mac has none, and there the installer asks perl when it knows that it is on a Mac.
+  if (!existsSync("/usr/bin/flock")) fake("flock", `exec perl -e '$SIG{ALRM} = sub { exit $ARGV[3] }; alarm $ARGV[1]; open L, "<&=$ARGV[4]"; flock L, 2 or die' -- "$@"`);
   fake("sudo", `echo "sudo $*" >> "$LOG"`);
   fake("curl", `for last; do :; done; echo "curl $last" >> "$LOG"; echo "$*" >> "${root}/curl-options"\nwhile [ "$1" != -o ]; do shift; done; cp "${release}/\${last##*/}" "$2"`);
   // A zip file here is a text, and unpacking it makes the app.
   fake("ditto", `[ "$(cat "$3")" = "the app" ] || exit 1; mkdir -p "$4/VinduRunner.app/Contents/Resources"; cp "${root}/after" "$4/VinduRunner.app/Contents/Resources/after-install.sh"`);
-  put(join(root, "after"), `echo "after-install $0" >> "$LOG"\nmkdir -p "$HOME/.local/bin"; cp "${root}/program" "$HOME/.local/bin/vindu"\n`);
+  put(join(root, "after"), `echo "after-install $0" >> "$LOG"; ${LOCK_NOW} >> "$LOG.lock"\nmkdir -p "$HOME/.local/bin"; cp "${root}/program" "$HOME/.local/bin/vindu"\n`);
   put(join(root, "program"), PROGRAM);
 
   const files: Record<string, string> = { "vindu-linux-arm64": PROGRAM, "vindu-linux-x64": `${PROGRAM}# x64\n`, "vindu-darwin-arm64.zip": "the app" };
@@ -53,6 +55,8 @@ function setup(system = "Linux", processor = "aarch64") {
   return {
     root, home, release, apps, program, put,
     unit: join(home, ".config/systemd/user/vindu.service"),
+    /** If somebody had the lock, once while the new program is set up and once at the pairing */
+    locks: () => readFileSync(`${log}.lock`, "utf8"),
     log: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []),
     /** The checksum is of the file that the installer copies, so the real runner is behind it. */
     useRealRunner() {
@@ -183,6 +187,46 @@ describe("the download", () => {
     for (const args of [["--form", "x"], ["--from"], ["now"]]) expect((await install(args)).code).toBe(1);
     untouched();
   });
+});
+
+describe("while vindu uninstall works, and the other way round", () => {
+  for (const system of ["Linux", "Darwin"]) {
+    test(`it has the lock until the program is set up, not while it pairs, and leaves no file for it: ${system}`, async () => {
+      const { install, locks, home } = setup(system, "arm64");
+      expect((await install()).code).toBe(0);
+      expect(locks()).toBe("locked\nfree\n");
+      expect(readdirSync(home).filter((name) => ![".local", ".config"].includes(name))).toEqual([]);
+    });
+
+    test(`it waits some seconds, then it stops and changes nothing, and a crash of the other one frees the lock: ${system}`, async () => {
+      const { install, log, home, untouched, program, put } = setup(system, "arm64");
+      const { release } = await lockHeld(home);
+      const start = Date.now();
+      const { code, out } = await install();
+      expect([code, out]).toEqual([1, expect.stringContaining("Nothing was changed")]);
+      expect(out).toContain("being removed");
+      expect(Date.now() - start).toBeLessThan(15_000);
+      expect(log().filter((line) => !line.includes("show-environment"))).toEqual([]);
+      untouched();
+
+      // What the one that has the lock is about to put in place
+      put(`${program}.new`, "of another installer");
+      expect((await install()).code).toBe(1);
+      expect(readFileSync(`${program}.new`, "utf8")).toBe("of another installer");
+      await release();
+      expect((await install()).code).toBe(0);
+    });
+
+    test(`it goes on when the other one ends in time: ${system}`, async () => {
+      const { install, home } = setup(system, "arm64");
+      const { release } = await lockHeld(home);
+      const installed = install();
+      await Bun.sleep(1500);
+      expect(existsSync(join(home, ".local"))).toBe(false);
+      await release();
+      expect((await installed).code).toBe(0);
+    });
+  }
 });
 
 describe("Linux", () => {

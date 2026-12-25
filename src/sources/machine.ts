@@ -48,7 +48,7 @@ export function machine({
     const before = last;
     last = readCpu();
     if (!(last.all > before.all)) throw new SourceProblem("error", "The system gave no CPU times.");
-    return (last.busy - before.busy) / (last.all - before.all);
+    return Math.min(1, Math.max(0, (last.busy - before.busy) / (last.all - before.all)));
   }
 
   async function memory() {
@@ -56,10 +56,11 @@ export function machine({
     const read = (pattern: RegExp) => Number(pattern.exec(text)?.[1]);
     let size, used;
     if (platform === "darwin") {
-      // As Activity Monitor counts it. Files kept in memory are free for any program that asks, so they do not count.
+      // What is not free. Files kept in memory are free for any program that asks. Not the sum of what is used:
+      // "Anonymous pages" can be 45 GB too high on a Mac that has run for days.
       const pages = (name: string) => read(new RegExp(`^${name}: +(\\d+)\\.$`, "m"));
       size = total();
-      used = (pages("Anonymous pages") - pages("Pages purgeable") + pages("Pages wired down") + pages("Pages occupied by compressor")) * read(/page size of (\d+) bytes/);
+      used = size - (pages("Pages free") + pages("File-backed pages") + pages("Pages purgeable")) * read(/page size of (\d+) bytes/);
     } else {
       size = read(/^MemTotal: +(\d+) kB$/m) * 1024;
       used = size - read(/^MemAvailable: +(\d+) kB$/m) * 1024;

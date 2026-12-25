@@ -4,13 +4,17 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { join } from "node:path";
 import { cleanEnv, commit, HOLDER, HOUSE_NAME, madeUpHome, must, privateCopy, RELEASES, run, SIGNER, TEAM, temp } from "./helpers";
 
-setDefaultTimeout(60_000);
+setDefaultTimeout(180_000); // one export takes up to 7 seconds on a busy Mac, and a test makes up to 8
 
 const home = madeUpHome();
 const env = cleanEnv(home);
-const repo = await privateCopy(env);
-const clean = await must(["git", "rev-parse", "HEAD"], repo, env);
-beforeEach(() => must(["git", "reset", "-q", "--hard", clean], repo, env));
+/** Each test has its own, so one that ran out of time cannot spoil the next. */
+let repo: string;
+let clean: string;
+beforeEach(async () => {
+  repo = await privateCopy(env);
+  clean = await must(["git", "rev-parse", "HEAD"], repo, env);
+});
 
 const LIST = "runner/scripts/public-files.txt";
 const exportTo = (out = join(temp(), "public"), address = RELEASES, other = {}) => run(["bash", "runner/scripts/export-public.sh", out, address], repo, { ...env, ...other }).then((result) => ({ ...result, folder: out }));
@@ -56,7 +60,6 @@ describe("a clean copy", () => {
     appendFileSync(join(repo, "runner/src/cli.ts"), "// changed, not committed\n");
     writeFileSync(join(repo, "runner/notes.txt"), "never added");
     expect(hash((await exportTo()).out)).toBe(before!);
-    rmSync(join(repo, "runner/notes.txt"));
   });
 
   test("has the tree hash that git gives the same files, twice the same, and another one after one changed byte", async () => {
@@ -197,23 +200,19 @@ const PLANTS: Record<string, string[]> = {
 };
 
 describe("it stops on", () => {
-  for (const [what, texts] of Object.entries(PLANTS)) {
-    test(`${what}, says where, and does not repeat it`, async () => {
-      const file = join(repo, "runner/src/queue.ts");
-      const line = readFileSync(file, "utf8").split("\n").length;
-      const plant = (text: string) => writeFileSync(file, `${readFileSync(file, "utf8")}// ${text} \n`);
-      const wrong: string[] = [];
-      for (const text of texts) {
-        await must(["git", "reset", "-q", "--hard", clean], repo, env);
-        plant(text);
+  for (const [what, texts] of Object.entries(PLANTS))
+    texts.forEach((text, i) =>
+      test(`${what} (${i + 1} of ${texts.length}), says where, and does not repeat it`, async () => {
+        const file = join(repo, "runner/src/queue.ts");
+        const before = readFileSync(file, "utf8");
+        writeFileSync(file, `${before}// ${text} \n`);
         await commit(repo, env);
         const result = await exportTo();
-        const right = result.code === 1 && result.out.includes(`src/queue.ts:${line}: ${what}`) && !result.out.includes(text) && !existsSync(result.folder);
-        if (!right) wrong.push(`${text} -> ${result.code} ${result.out}`);
-      }
-      expect(wrong).toEqual([]);
-    });
-  }
+        refused(result, `src/queue.ts:${before.split("\n").length}: ${what}`);
+        expect(result.out).not.toContain(text);
+        expect(existsSync(result.folder)).toBe(false);
+      }),
+    );
 
   test("all of them at once, and names each place", async () => {
     const all = Object.entries(PLANTS).map(([what, [text]]) => [what, text]);

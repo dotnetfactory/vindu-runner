@@ -1,5 +1,5 @@
-import { onTestFinished } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { expect, onTestFinished } from "bun:test";
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "../../src/schedule";
@@ -10,6 +10,27 @@ export function newHome() {
   onTestFinished(() => rmSync(home, { recursive: true, force: true }));
   return home;
 }
+
+/** For "vindu uninstall" on a Mac where a real vindu may run: launchd knows none, and macOS cannot be asked about the login item. */
+export function walledOff(...command: string[]) {
+  if (process.platform !== "darwin") return command;
+  const bin = newHome();
+  writeFileSync(join(bin, "launchctl"), "#!/bin/sh\nexit 113\n", { mode: 0o755 });
+  const wall = '(version 1) (allow default) (deny mach-lookup) (deny process-exec (literal "/bin/launchctl"))';
+  return ["/usr/bin/sandbox-exec", "-p", wall, "/usr/bin/env", `PATH=${bin}:${process.env.PATH}`, ...command];
+}
+
+/** Another program that has the lock which install.sh and "vindu uninstall" share. `release` kills it, as a crash would. */
+export async function lockHeld(home: string) {
+  const child = Bun.spawn(["perl", "-e", 'open L, "<", $ARGV[0]; flock L, 2 or die; $| = 1; print "held"; sleep 100', home], { stdout: "pipe" });
+  const release = () => (child.kill("SIGKILL"), child.exited);
+  onTestFinished(() => void release());
+  expect(new TextDecoder().decode((await child.stdout.getReader().read()).value)).toBe("held");
+  return { release };
+}
+
+/** A shell command that says if somebody has that lock now. */
+export const LOCK_NOW = `perl -e 'open L, "<", $ENV{HOME}; print flock(L, 6) ? "free\n" : "locked\n"'`;
 
 /** Time that moves only when a test says so. */
 export class FakeClock implements Clock {

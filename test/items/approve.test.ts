@@ -27,7 +27,7 @@ function setup(...items: ReturnType<typeof item>[]) {
   cleanUp.push(() => listener.stop(true));
   const state = new State(join(home, ".vindu"));
   state.writeTokens({ device: FAKE.deviceId, main: FAKE.main });
-  state.writeConfig({ server: listener.url.origin, device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: {} });
+  state.writeConfig({ server: listener.url.origin, device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email, accountId: FAKE.accountId }, sources: {} });
   const env = (more: object) => ({ PATH: process.env.PATH, HOME: home, ...more });
 
   /** Runs a command without a terminal. */
@@ -299,14 +299,14 @@ describe("approve", () => {
 });
 
 describe("pairing again", () => {
-  test("names each collector that goes on, with what stops it, and status names it too", async () => {
+  test("with the same account: names each collector that goes on, with what stops it, and status names it too", async () => {
     const m = setup();
     const two = item("item-2", { ...collector, name: "books-sold", output: [{ key: "books_sold.x", type: "series" }] });
     const three = item("item-3", { ...collector, name: "old-list", output: [{ key: "old_list.x", type: "series" }] });
     for (const one of [item("item-1", collector), two, three, item("item-4", action)]) storeApproved(m.state, one, 5);
     writeFileSync(m.copy("item-2"), "x"); // does not run
     m.state.writeRun({ device: FAKE.deviceId, sandbox: {}, sources: { old_list: { blockedSeq: 5 } } }); // nor this one
-    m.server.pairing = [{ status: "confirmed", deviceId: "device-2", name: "other", email: "other@example.com", tokens: { main: FAKE.main, deep: FAKE.deep } }];
+    m.server.pairing = [{ status: "confirmed", deviceId: "device-2", name: "other", email: FAKE.email, accountId: FAKE.accountId, tokens: { main: FAKE.main, deep: FAKE.deep } }];
     const { code, out } = await m.vindu(["pair", "--server", m.listener.url.origin]);
     expect(code).toBe(0);
     expect(out).toContain("Turned on: reading-list. Nothing else is sent until you type it here.");
@@ -318,6 +318,48 @@ describe("pairing again", () => {
     await m.vindu(["remove", "reading-list"]);
     expect((await m.vindu(["pair", "--server", m.listener.url.origin])).out).toContain("Turned on: nothing yet.");
   });
+
+  test("with another account: no yes is left, no copy, and the new board hears of none", async () => {
+    const m = setup();
+    for (const [i, one] of [collector, { ...collector, name: "old-list", output: [{ key: "old_list.x", type: "series" }] }, action].entries()) storeApproved(m.state, item(`item-${i}`, one), 5);
+    await m.vindu(["remove", "old-list"]); // the board does not know it yet
+    m.server.pairing = [{ status: "confirmed", deviceId: "device-2", name: "other", email: "other@example.com", accountId: "account-2", tokens: { main: FAKE.main, deep: FAKE.deep } }];
+    const { code, out } = await m.vindu(["pair", "--server", m.listener.url.origin]);
+    expect(code).toBe(0);
+    expect(out).toContain("Turned on: nothing yet.");
+    expect(out).toContain("Deleted here: reading-list, backup-now. You approved them for the other board. To see what this one asks for: vindu approve\n");
+    expect(out).not.toContain("old-list");
+    expect(modes(m.home).filter((line) => line.startsWith("items"))).toEqual([]);
+  });
+
+  test("while a question is open: a yes for the board before stores nothing", async () => {
+    const m = setup(item("item-1", collector));
+    m.server.onRequest = ({ method }) => method === "POST" && m.state.writeConfig({ ...m.state.config(), device: { id: "device-2", name: "other", email: "other@example.com" } });
+    const { code, out } = await m.approve(["yes\r"]);
+    expect([code, m.stored()]).toEqual([1, []]);
+    expect(out).toContain("was connected again in the meantime");
+  });
+
+  // The two commands at the same time: one is held right before it writes a file, and the other runs from its start to its end.
+  for (const [held, file] of [["pair", "tokens.json"], ["approve", "items/item-1.txt"], ["approve", "items/item-1.json"]] as const)
+    test(`with another account, while ${held} is about to write ${file}: no yes for the board before is left`, async () => {
+      const m = setup(item("item-1", collector));
+      m.server.pairing = [{ status: "confirmed", deviceId: "device-2", name: "other", email: "other@example.com", accountId: "account-2", tokens: { main: FAKE.main, deep: FAKE.deep } }];
+      const both = {
+        pair: (more = {}) => m.vindu(["pair", "--server", m.listener.url.origin], "", more),
+        approve: (more = {}) => m.approve(["yes\r"], [], more),
+      };
+      const first = both[held]({ HOLD: file });
+      for (const end = Date.now() + 30_000; !existsSync(join(m.home, "held")); await Bun.sleep(20)) if (Date.now() > end) throw new Error(`${held} never came to ${file}`);
+      const second = await both[held === "pair" ? "approve" : "pair"]();
+      if (held === "pair") expect([second.code, m.stored()], "the yes was for the board that is still connected").toEqual([0, ["item-1 approved"]]);
+      writeFileSync(join(m.home, "go on"), "");
+      const { code, out } = await first;
+      expect(m.state.config().device?.id).toBe("device-2");
+      expect([m.stored(), existsSync(m.copy("item-1"))]).toEqual([[], false]);
+      expect([code, second.code]).toEqual(held === "pair" ? [0, 0] : [1, 0]);
+      if (held === "approve") expect(out).toContain("so nothing was stored");
+    });
 });
 
 describe("items and remove", () => {

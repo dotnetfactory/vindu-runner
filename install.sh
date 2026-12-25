@@ -52,7 +52,7 @@ If this system has systemd, sign in directly as the user who will run vindu, not
 
   bin=$HOME/.local/bin/vindu
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp" "$bin.new"' EXIT
+  trap 'rm -rf "$tmp"' EXIT
   trap 'exit 1' HUP INT TERM
 
   # --- Download and check ---
@@ -68,6 +68,15 @@ If this system has systemd, sign in directly as the user who will run vindu, not
   [ "${actual%% *}" = "$expected" ] || stop "The checksum of $file is wrong, so the file is damaged or not ours. Nothing was changed. Try again in a few minutes."
 
   # --- Install ---
+
+  # "vindu uninstall" and a second installer take the same lock. It is on the home folder itself, so it leaves no file, and the
+  # system frees it when this script ends, also after a crash. A Mac has no flock command. The lock stays with 9 when perl ends.
+  # shortcut: a home folder that knows no locks, as some on a network, is no reason to stop. Then nothing keeps the two apart.
+  exec 9<"$HOME"
+  if [ "$system" = Linux ]; then flock -w 5 -E 75 9
+  else /usr/bin/perl -e '$SIG{ALRM} = sub { exit 75 }; alarm 5; open L, "<&=9"; flock L, 2'
+  fi || [ $? != 75 ] || stop "vindu is being removed from this machine, or installed in another window. Nothing was changed. Try again when that is done."
+  trap 'rm -rf "$tmp" "$bin.new"' EXIT
 
   if [ "$system" = Linux ]; then
     unit=$HOME/.config/systemd/user/vindu.service
@@ -131,6 +140,8 @@ To type vindu without its folder, add this line to the settings file of your she
       stop "The new version could not be set up, so the old one is back and runs."
     }
   fi
+  exec 9<&-
+  trap 'rm -rf "$tmp"' EXIT # the other file can be one of another installer by now
   echo "
 vindu $("$bin" --version) is installed."
 

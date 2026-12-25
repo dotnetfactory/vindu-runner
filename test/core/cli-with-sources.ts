@@ -18,6 +18,7 @@ const sources: Source[] = [
       if (!folder) throw new Error("Name a folder: vindu source on git --folder <path>");
       return { folders: folder };
     },
+    describe: ({ folders }) => folders,
     collect: async ({ options }) => ({ definitions: [{ key: "git.commits", type: "series", label: options.folders.join() }] }),
   },
   {

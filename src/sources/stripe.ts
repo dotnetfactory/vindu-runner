@@ -1,8 +1,9 @@
 // Recurring revenue, active subscriptions and revenue, with a restricted key that can only read. The rules for each
 // number are in docs/permissions.md.
+import { createHash } from "node:crypto";
 import type { Fetch } from "../client";
-import { LIMITS, type Definition, type Point } from "../protocol";
-import { callProvider, unexpected } from "./provider";
+import { LIMITS, type Definition, type Point, type Snapshot } from "../protocol";
+import { callProvider, last30Days, localTime, unexpected } from "./provider";
 import { SourceProblem, shorten, type Source } from "./source";
 
 const API = "https://api.stripe.com";
@@ -21,10 +22,27 @@ const DIGITS: Record<string, number> = {
 };
 
 /** Charges that had not worked yet in the last run, and those of its last LATE_SEC that were counted. */
-type Memory = { waiting: string[]; counted?: string[] };
+type Memory = { waiting: string[]; counted?: string[]; days?: Days };
+/** Revenue per day. Every hour adds to it. What was before the first hour is read once, the newest first, in as many runs as it takes. */
+type Days = {
+  /** Says without its name which account, currency and time zone the sums are from. */
+  of: string;
+  /** The first hour that was added, and the end of the last one. */
+  begin: number;
+  to: number;
+  /** Per date, in the currency's smallest unit. */
+  sums: Record<string, number>;
+  /** The last charge that was read of the time before, and its date. That date and those before it are not complete. */
+  unread?: { after?: string; date: string };
+  /** Waiting payments of the time before. They count when they have worked. */
+  skip: string[];
+  /** The last date with an amount in another currency. */
+  other?: string;
+};
 type Query = Record<string, string | number | string[]>;
 
-export function stripe({ fetch = globalThis.fetch as Fetch } = {}): Source {
+/** `pages` and `seconds` limit how much of the time before the first hour one run reads. */
+export function stripe({ fetch = globalThis.fetch as Fetch, pages = 100, seconds = 60 } = {}): Source {
   return {
     name: "stripe",
     everySec: HOUR,
@@ -54,17 +72,23 @@ export function stripe({ fetch = globalThis.fetch as Fetch } = {}): Source {
         return body;
       }
 
+      async function getPage(path: string, query: Query): Promise<{ data: any[]; has_more: boolean }> {
+        const page = await get(path, { ...query, limit: 100 });
+        if (!Array.isArray(page?.data) || (page.has_more && !page.data.length)) throw unexpected("Stripe");
+        return page;
+      }
+
       async function list(path: string, query: Query): Promise<any[]> {
         const all: any[] = [];
         for (let after = {}; ; after = { starting_after: all.at(-1).id }) {
-          const page = await get(path, { ...query, limit: 100, ...after });
-          if (!Array.isArray(page?.data) || (page.has_more && !page.data.length)) throw unexpected("Stripe");
+          const page = await getPage(path, { ...query, ...after });
           all.push(...page.data);
           if (!page.has_more) return all;
         }
       }
 
-      const currency = (await get("/v1/account"))?.default_currency;
+      const account = await get("/v1/account");
+      const currency = account?.default_currency;
       if (typeof currency !== "string" || !/^[a-z]{3}$/.test(currency)) throw unexpected("Stripe");
       const digits = DIGITS[currency] ?? 2;
       const money = (smallest: number) => Number((smallest / 10 ** digits).toFixed(digits));
@@ -99,23 +123,47 @@ export function stripe({ fetch = globalThis.fetch as Fetch } = {}): Source {
       // --- Charges ---
 
       const isWaiting = (charge: any) => charge.status === "pending" || (charge.status === "succeeded" && !charge.captured && !charge.refunded);
-      let otherCurrency = active.length > own.length;
       const revenue = new Map<number, number>();
       const hasWorked = (charge: any) => charge.status === "succeeded" && charge.captured;
-      const add = (charge: any, hour: number) => {
+      // A copy, because a run that fails must not change what the last one knew.
+      let { waiting = [], counted, days } = structuredClone(before ?? {}) as Partial<Memory>;
+      const from = Math.max(since ?? slot - HOUR, slot - LIMITS.pointMaxAgeSec + HOUR);
+
+      const timeZone: string = account.settings?.dashboard?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const dateOf = (at: number) => {
+        const { year, month, day } = localTime(at, timeZone, "Stripe");
+        return `${year}-${month}-${day}`;
+      };
+      const of = createHash("sha256").update([account.id, key.slice(0, "rk_live_".length), currency, timeZone].join(" ")).digest("hex");
+      // After a gap, a new pairing or another account, all days are read again.
+      if (days?.of !== of || days.to !== from || from > slot) {
+        const begin = Math.min(from, slot);
+        days = { of, begin, to: slot, sums: {}, unread: { date: dateOf(begin) }, skip: waiting };
+      }
+      const perDay = days;
+      const wasWaiting = new Set(waiting);
+
+      const addToDay = (charge: any, at: number) => {
         if (!hasWorked(charge)) return;
         if (!Number.isInteger(charge.amount_captured)) throw unexpected("Stripe");
-        if (charge.currency === currency) revenue.set(hour, revenue.get(hour)! + charge.amount_captured);
-        else otherCurrency = true;
+        const date = dateOf(at);
+        if (charge.currency === currency) perDay.sums[date] = (perDay.sums[date] ?? 0) + charge.amount_captured;
+        else if (date > (perDay.other ?? "")) perDay.other = date;
       };
-      let { waiting = [], counted } = (before ?? {}) as Partial<Memory>;
-      const from = Math.max(since ?? slot - HOUR, slot - LIMITS.pointMaxAgeSec + HOUR);
+      /** `at` is the time at which it counts. */
+      const add = (charge: any, at: number) => {
+        // One from before the first hour comes below, with the time before.
+        if (charge.created >= perDay.begin || wasWaiting.has(charge.id)) addToDay(charge, at);
+        if (!hasWorked(charge) || charge.currency !== currency) return;
+        const hour = Math.floor(at / HOUR) * HOUR;
+        revenue.set(hour, revenue.get(hour)! + charge.amount_captured);
+      };
       if (from < slot) {
         for (let hour = from; hour < slot; hour += HOUR) revenue.set(hour, 0);
         // Not after a new pairing: the new device gets its first hour in full.
         const known = from === since && counted && new Set(counted);
         const charges = await list("/v1/charges", { "created[gte]": known ? from - LATE_SEC : from, "created[lt]": slot });
-        for (const charge of charges) if (!known || !known.has(charge.id)) add(charge, charge.created < from ? slot - HOUR : Math.floor(charge.created / HOUR) * HOUR);
+        for (const charge of charges) if (!known || !known.has(charge.id)) add(charge, charge.created < from ? slot - HOUR : charge.created);
         // shortcut: one call per waiting payment, change it when an account has hundreds of bank debits on the way
         const asked = [];
         const read = new Set(charges.map(({ id }) => id));
@@ -124,6 +172,29 @@ export function stripe({ fetch = globalThis.fetch as Fetch } = {}): Source {
         waiting = [...asked, ...charges].filter((charge) => charge && isWaiting(charge)).map(({ id }) => id);
         counted = charges.filter((charge) => hasWorked(charge) && charge.created >= slot - LATE_SEC).map(({ id }) => id);
       } else if (from > slot) counted = undefined; // The clock went back, so these are of another hour.
+      perDay.to = slot;
+
+      const dates = last30Days(dateOf(now));
+      const stopAt = performance.now() + seconds * 1000;
+      for (let read = 0; perDay.unread && perDay.unread.date >= dates[0] && read < pages && (!read || performance.now() < stopAt); read++) {
+        const { after } = perDay.unread;
+        let page;
+        try {
+          page = await getPage("/v1/charges", { "created[gte]": now - LIMITS.pointMaxAgeSec - HOUR, "created[lt]": perDay.begin, ...(after && { starting_after: after }) });
+        } catch {
+          break; // The next run goes on from here. All other numbers are good.
+        }
+        for (const charge of page.data) if (!perDay.skip.includes(charge.id)) addToDay(charge, charge.created);
+        const last = page.data.at(-1);
+        perDay.unread = page.has_more ? { after: last.id, date: dateOf(last.created) } : undefined;
+      }
+      const { unread, other } = perDay;
+      const isAllRead = !unread || unread.date < dates[0];
+      if (isAllRead) Object.assign(perDay, { unread: undefined, skip: [] });
+      perDay.sums = Object.fromEntries(dates.map((date) => [date, perDay.sums[date] ?? 0]));
+      // A day that is not complete is left out, so no number is too low.
+      const complete = dates.filter((date) => isAllRead || date > unread.date).map((date) => ({ date, revenue: money(perDay.sums[date]) }));
+      const otherCurrency = active.length > own.length || (other !== undefined && other >= dates[0]);
 
       // --- What is sent ---
 
@@ -133,6 +204,7 @@ export function stripe({ fetch = globalThis.fetch as Fetch } = {}): Source {
         series("active_subscriptions", "count", "Active subscriptions"),
         series("revenue", currency, "Revenue"),
         { key: "stripe.by_product", type: "latest", label: "Recurring revenue by product", intervalSec: HOUR },
+        { key: "stripe.by_day", type: "latest", label: "Revenue per day", intervalSec: HOUR },
       ];
       const points: Point[] = [{ key: "stripe.active_subscriptions", ts: now, value: active.length }];
       const sold = [...products].sort(([, a], [, b]) => b.smallest - a.smallest);
@@ -144,12 +216,15 @@ export function stripe({ fetch = globalThis.fetch as Fetch } = {}): Source {
         key.startsWith("rk_test_") && "This key reads Stripe's test data, not real payments.",
         otherCurrency && `Only ${code}, the default currency of the account, is counted. There are amounts in others.`,
         byUsage && "Prices by usage are not part of the recurring revenue.",
+        !isAllRead && `Revenue per day has ${complete.length} of 30 days so far, and the days before them are not complete. Every run reads more of them.`,
       ];
+      const snapshots: Snapshot[] = complete.length ? [{ key: "stripe.by_day", ts: now, doc: { currency, days: complete } }] : [];
+      if (!unclear) snapshots.push({ key: "stripe.by_product", ts: now, doc: { currency, items: await split(sold) } });
       return {
         definitions,
         points,
-        snapshots: unclear ? [] : [{ key: "stripe.by_product", ts: now, doc: { currency, items: await split(sold) } }],
-        memory: { waiting, counted } satisfies Memory,
+        snapshots,
+        memory: { waiting, counted, days } satisfies Memory,
         note: notes.filter(Boolean).join(" ") || undefined,
         problem: unclear ? new SourceProblem("error", `The amount of ${unclear} ${unclear === 1 ? "subscription" : "subscriptions"} cannot be worked out, so no recurring revenue is sent. Active subscriptions and revenue are.`) : undefined,
       };

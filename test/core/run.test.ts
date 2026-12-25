@@ -59,9 +59,9 @@ function machine({ sources = [counter("machine")] as Source[], paired = true, ra
     if (url.endsWith("/push") && loseAnswers-- > 0) throw new Error("connection lost");
     return response;
   };
-  const pair = (id = FAKE.deviceId) => {
+  const pair = (id = FAKE.deviceId, email = FAKE.email, accountId: string | undefined = FAKE.accountId) => {
     state.writeTokens({ device: id, main: FAKE.main });
-    state.writeConfig({ ...state.config(), device: { id, name: FAKE.name, email: FAKE.email } });
+    state.writeConfig({ ...state.config(), device: { id, name: FAKE.name, email, accountId } });
   };
   const set = (name: string, change: object) => {
     const config = state.config();
@@ -464,6 +464,31 @@ describe("answers of the server", () => {
     expect(m.server.requests.length).toBeGreaterThan(before);
     expect(m.state.run().removed).toBeUndefined();
   });
+
+  for (const [what, id, email, isKept, accountId] of [
+    ["the same account", "device-2", FAKE.email, true, FAKE.accountId],
+    ["another account", "device-2", "other@example.com", false, "account-2"],
+    ["another account with the same address", "device-2", FAKE.email, false, "account-2"],
+    ["another account with the same id, as a copy of a server can give it", FAKE.deviceId, "other@example.com", false, "account-2"],
+  ] as const)
+    test(`paired again with ${what}: unsent numbers are dropped, and what a source remembers ${isKept ? "stays" : "too"}`, async () => {
+      const seen: Run[] = [];
+      const m = machine({ sources: [counter("git", { collect: async (r) => (seen.push(r), { definitions: [{ key: "git.value", type: "series" }], points: [{ key: "git.value", ts: r.now, value: 1 }], memory: "not sent yet" }) })] });
+      m.server.reply("/push", 503);
+      m.start();
+      await m.clock.advance(10 * MIN);
+      const [before, asked, runs] = [m.clock.now() / SEC, m.server.requests.length, seen.length];
+      expect(seen.at(-1)!.memory).toBe("not sent yet");
+      m.set("git", { onSeq: 2 });
+      m.pair(id, email, accountId);
+      m.server.recover();
+      await m.clock.advance(2 * MIN);
+      expect(seen[runs].memory).toBe(isKept ? "not sent yet" : undefined);
+      expect(seen[runs].since).toBeUndefined();
+      const points = m.server.requests.slice(asked).flatMap(({ path, body }) => (path === "/push" ? body.points : []));
+      expect(points.length).toBeGreaterThan(0);
+      for (const { ts } of points) expect(ts).toBeGreaterThanOrEqual(Math.floor(before / 60) * 60);
+    });
 
   test("401 is remembered over a restart", async () => {
     const m = machine();

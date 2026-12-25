@@ -1,11 +1,11 @@
 // The Mac app without a virtual machine, an Apple key or a login item: signed ad hoc, and the real signing steps with stand-ins
 // for the programs that reach another machine or Apple. run.sh runs these and then the machine test.
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, onTestFinished, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DEEP_SOURCES, MAC_SOURCES_SHIPPED, RUNNER_VERSION } from "../../src/protocol";
-import { newHome } from "../core/helpers";
+import { LOCK_NOW, newHome, walledOff } from "../core/helpers";
 
 setDefaultTimeout(120_000);
 
@@ -38,6 +38,24 @@ const files = (app: string) => readdirSync(app, { recursive: true }).map(String)
 const PERSONAL = "Contents/Helpers/VinduPersonal.app";
 /** In the compiled second program: every address it can send to. */
 const ADDRESS = /https?:\/\/[\x21-\x7e]+/g;
+
+const JOB = `gui/${process.getuid!()}/day.vindu.runner`;
+/** The process that macOS runs as the service of vindu, whichever copy that is. */
+const servicePid = async () => /^\tpid = (\d+)$/m.exec((await run(["launchctl", "print", JOB])).out)?.[1];
+/** Has macOS run this program under the name of vindu's service, for one test. False when that name is taken: a vindu is installed on this Mac. */
+async function startService(...program: string[]): Promise<boolean> {
+  const plist = join(newHome(), "day.vindu.runner.plist");
+  writeFileSync(plist, JSON.stringify({ Label: "day.vindu.runner", ProgramArguments: program, RunAtLoad: true }));
+  await run(["plutil", "-convert", "xml1", plist]);
+  if ((await run(["launchctl", "bootstrap", dirname(JOB), plist])).code !== 0) return false;
+  onTestFinished(() => void Bun.spawnSync(["launchctl", "bootout", JOB]));
+  for (const end = Date.now() + 20_000; !(await servicePid()) && Date.now() < end; ) await Bun.sleep(100);
+  return true;
+}
+const launchdHas = (name: string) => process.platform === "darwin" && Bun.spawnSync(["launchctl", "print", name]).success;
+/** Nobody signed in at the screen: then macOS runs no such service at all. */
+const hasServices = launchdHas(dirname(JOB));
+const isNameFree = hasServices && !launchdHas(JOB);
 
 const json = async (file: string) => JSON.parse((await run(["plutil", "-convert", "json", "-o", "-", file])).out);
 
@@ -102,13 +120,13 @@ onMac("the app", () => {
   });
 
   test("vindu uninstall removes the app, the command and the settings, and nothing beside them", async () => {
-    // Only the program, without the agent's file, so this can never touch a login item of the Mac it runs on.
+    // Only the program, without the agent's file: it has no login item, and it ends no program that is not its own.
     const home = newHome();
     const own = join(home, "Applications/VinduRunner.app");
     const second = join(home, "Applications/VinduPersonal.app");
     for (const each of [own, second]) mkdirSync(join(each, "Contents/MacOS"), { recursive: true });
     copyFileSync(join(app, "Contents/MacOS/vindu"), join(own, "Contents/MacOS/vindu"));
-    script(join(second, "Contents/MacOS/login-item"), `echo "$*" >> "${home}/asked"; [ ! -e "${home}/refuse" ] || { echo "macOS refused" >&2; exit 1; }`);
+    script(join(second, "Contents/MacOS/login-item"), `echo "$* $(${LOCK_NOW})" >> "${home}/asked"; [ ! -e "${home}/refuse" ] || { echo "macOS refused" >&2; exit 1; }`);
     writeFileSync(join(home, "Applications/Other"), "");
     mkdirSync(join(home, ".vindu"));
     writeFileSync(join(home, ".vindu/config.json"), "{}");
@@ -116,20 +134,130 @@ onMac("the app", () => {
     for (const name of ["vindu", "other"]) script(join(home, ".local/bin", name), `exec "${own}/Contents/MacOS/vindu" "$@"`);
 
     const command = join(home, ".local/bin/vindu");
-    expect((await run([command, "uninstall"], { HOME: home }, "n\n")).code).toBe(1);
+    expect((await run(walledOff(command, "uninstall"), { HOME: home }, "n\n")).code).toBe(1);
     expect([existsSync(own), existsSync(command), existsSync(join(home, "asked"))]).toEqual([true, true, false]);
 
     // Without its login item gone, the app must stay: launchd would start nothing for ever.
     writeFileSync(join(home, "refuse"), "");
-    expect(await run([command, "uninstall"], { HOME: home }, "y\n")).toEqual({ code: 1, out: expect.stringContaining("macOS refused") });
+    expect(await run(walledOff(command, "uninstall"), { HOME: home }, "y\n")).toEqual({ code: 1, out: expect.stringContaining("macOS refused") });
     expect([existsSync(own), existsSync(second), existsSync(command)]).toEqual([true, true, true]);
     rmSync(join(home, "refuse"));
 
-    const { code, out } = await run([command, "uninstall"], { HOME: home }, "y\n");
+    const { code, out } = await run(walledOff(command, "uninstall"), { HOME: home }, "y\n");
     expect([code, out]).toEqual([0, expect.stringContaining("stays on the board")]);
-    expect(readFileSync(join(home, "asked"), "utf8")).toBe("off\noff\n");
+    // No installer can begin while it works
+    expect(readFileSync(join(home, "asked"), "utf8")).toBe("off locked\noff locked\n");
     rmSync(join(home, "asked"));
     expect(readdirSync(home, { recursive: true }).map(String).sort()).toEqual([".local", ".local/bin", ".local/bin/other", "Applications", "Applications/Other"]);
+  });
+
+  /** Only the program, as in the test above. */
+  function copyOfApp() {
+    const home = newHome();
+    const program = join(home, "Applications/VinduRunner.app/Contents/MacOS/vindu");
+    mkdirSync(dirname(program), { recursive: true });
+    copyFileSync(join(app, "Contents/MacOS/vindu"), program);
+    return { home, program };
+  }
+
+  // On a Mac with a real vindu that one is the other copy, and it must go on.
+  test.if(hasServices)("vindu uninstall changes nothing while another copy runs, and says so", async () => {
+    await startService("/bin/sleep", "600");
+    const pid = await servicePid();
+    expect(pid).toBeTruthy();
+    // All copies of one account share these.
+    const { home, program } = copyOfApp();
+    const shared = [".vindu/config.json", ".vindu/tokens.json", ".vindu/secrets.json"].map((name) => join(home, name));
+    for (const file of shared) (mkdirSync(dirname(file), { recursive: true }), writeFileSync(file, "{}"));
+    // Without the command vindu, which would name the installed copy
+    for (const command of [[process.execPath, join(RUNNER, "src/cli.ts")], [program]]) {
+      const { code, out } = await run([...command, "uninstall"], { HOME: home }, "y\n");
+      expect(await servicePid()).toBe(pid);
+      expect([code, out]).toEqual([1, expect.stringMatching(/Another copy of vindu runs on this Mac[^]*nothing was changed/)]);
+      expect(out).not.toContain("deleted");
+      for (const file of [program, ...shared]) expect(existsSync(file)).toBe(true);
+    }
+  });
+
+  // launchd knows no program here, as in the seconds before it starts one again
+  test("vindu uninstall changes nothing when the installer put another copy in place, also while that one does not run", async () => {
+    const { program } = copyOfApp();
+    const { home, app: other, command, install, calls } = installed("not found");
+    expect((await install()).code).toBe(0);
+    const asked = calls();
+    const config = join(home, ".vindu/config.json");
+    mkdirSync(dirname(config));
+    writeFileSync(config, "{}");
+    const uninstall = () => run(walledOff(program, "uninstall"), { HOME: home }, "y\n");
+    const { code, out } = await uninstall();
+    expect([code, out]).toEqual([1, expect.stringContaining(`${other}/Contents/MacOS/vindu\n`)]);
+    expect(out).toContain("vindu uninstall");
+    expect(out).not.toMatch(/\[y\/N\]|deleted/);
+    for (const file of [program, command, config, other]) expect(existsSync(file)).toBe(true);
+    expect(calls()).toEqual(asked);
+
+    // Moved or deleted by hand: the command leads nowhere, and must not keep a copy that is left from cleaning up
+    rmSync(other, { recursive: true });
+    expect((await uninstall()).code).toBe(0);
+    for (const file of [program, command, config]) expect(existsSync(file)).toBe(false);
+  });
+
+  test("vindu uninstall keeps the settings and the new app when the installer works while the service ends", async () => {
+    const { home, program } = copyOfApp();
+    const config = join(home, ".vindu/config.json");
+    mkdirSync(dirname(config));
+    writeFileSync(config, "{}");
+    const loginItem = join(home, "Applications/VinduPersonal.app/Contents/MacOS/login-item");
+    mkdirSync(dirname(loginItem), { recursive: true });
+    // The last step of ending the service
+    script(loginItem, `mv "${program}" "${home}/old" && cp "${home}/old" "${program}"; exit "$(cat "${home}/code")"`);
+    // Also when macOS refuses that step
+    for (const answer of [0, 1]) {
+      writeFileSync(join(home, "code"), String(answer));
+      const { code, out } = await run(walledOff(program, "uninstall"), { HOME: home }, "y\n");
+      expect([code, out]).toEqual([1, expect.stringContaining("were kept")]);
+      expect(out).toContain("vindu service on");
+      expect(out).not.toContain("deleted");
+      for (const file of [program, config]) expect(existsSync(file)).toBe(true);
+    }
+  });
+
+  test("vindu uninstall changes nothing when launchd starts another copy only after the first look at it", async () => {
+    const { home, program } = copyOfApp();
+    const config = join(home, ".vindu/config.json");
+    mkdirSync(dirname(config));
+    writeFileSync(config, "{}");
+    // Seen once, as a program that ends again and again
+    script(join(home, "launchctl"), `echo >> "${home}/looks"; [ "$(wc -l < "${home}/looks")" -ne 2 ] || printf '\\tpid = ${process.pid}\\n'`);
+    const { code, out } = await run(walledOff("/usr/bin/env", `PATH=${home}:${process.env.PATH}`, program, "uninstall"), { HOME: home }, "y\n");
+    expect([code, out]).toEqual([1, expect.stringMatching(/Another copy of vindu is in use on this Mac[^]*nothing was changed/)]);
+    expect(out).not.toContain("deleted");
+    for (const file of [program, config]) expect(existsSync(file)).toBe(true);
+  });
+
+  test.if(isNameFree)("vindu uninstall ends its own program when macOS has no login item for it but still runs it", async () => {
+    const { home, program } = copyOfApp();
+    expect(await startService("/usr/bin/env", `HOME=${home}`, program, "run")).toBe(true);
+    const pid = Number(await servicePid());
+    const { code, out } = await run([program, "uninstall"], { HOME: home }, "y\n");
+    expect([code, out]).toEqual([0, expect.not.stringContaining("Another copy")]);
+    expect((await run(["launchctl", "print", JOB])).code).not.toBe(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  test("vindu uninstall gives macOS some seconds to end the program, and says so when it still runs", async () => {
+    for (const [looks, code] of [[3, 0], [1e9, 1]]) {
+      const { home, program } = copyOfApp();
+      const config = join(home, ".vindu/config.json");
+      mkdirSync(dirname(config));
+      writeFileSync(config, "{}");
+      // The program that asks stands for the one of the service, because it is the same file. After "bootout" it is there for some more looks
+      script(join(home, "launchctl"), `case $1 in bootout) touch "${home}/ended" ;; *) [ ! -e "${home}/ended" ] || echo >> "${home}/looks"; [ "$(cat "${home}/looks" 2> /dev/null | wc -l)" -ge ${looks} ] || printf '\\tpid = %s\\n' $PPID ;; esac`);
+      const result = await run(walledOff("/usr/bin/env", `PATH=${home}:${process.env.PATH}`, program, "uninstall"), { HOME: home }, "y\n");
+      expect([result.code, result.out]).toEqual([code, code ? expect.stringContaining("macOS did not end the program") : expect.not.stringContaining("not fully removed")]);
+      expect(existsSync(join(home, "ended"))).toBe(true);
+      expect(existsSync(program)).toBe(code === 1);
+    }
   });
 
   test("an app that cannot be removed is named, with what to do", async () => {
@@ -138,7 +266,7 @@ onMac("the app", () => {
     mkdirSync(join(own, "Contents/MacOS"), { recursive: true });
     copyFileSync(join(app, "Contents/MacOS/vindu"), join(own, "Contents/MacOS/vindu"));
     chmodSync(join(own, "Contents/MacOS"), 0o555);
-    const { code, out } = await run([join(own, "Contents/MacOS/vindu"), "uninstall"], { HOME: home }, "y\n");
+    const { code, out } = await run(walledOff(join(own, "Contents/MacOS/vindu"), "uninstall"), { HOME: home }, "y\n");
     chmodSync(join(own, "Contents/MacOS"), 0o755);
     expect([code, out]).toEqual([1, expect.stringContaining("Trash")]);
     expect(out).toContain(own);
@@ -220,8 +348,8 @@ onMac("the second app", () => {
 });
 
 onMac("the login item", () => {
-  /** `vindu service on`, in a process where macOS says no to adding it and then answers with this status. It never asks the real macOS. */
-  const refused = (status: number) =>
+  /** `vindu service on|off`, in a process where macOS says no to that and then answers with this status. It never asks the real macOS. */
+  const refused = (status: number, action = "on", env: Record<string, string> = {}) =>
     run([process.execPath, "-e", `
       import { dlopen, JSCallback } from "bun:ffi";
       import { main } from ${JSON.stringify(join(RUNNER, "src/cli.ts"))};
@@ -236,9 +364,9 @@ onMac("the login item", () => {
         const { ptr } = new JSCallback(() => value, { args: ["ptr", "ptr", "ptr"], returns });
         if (!objc.class_replaceMethod(objc.objc_getClass(c("SMAppService")), objc.sel_registerName(c(method)), ptr, c(""))) throw new Error("no method " + method);
       };
-      answer("registerAndReturnError:", "bool", false);
+      for (const method of ["registerAndReturnError:", "unregisterAndReturnError:"]) answer(method, "bool", false);
       answer("status", "i64", ${status});
-      process.exit(await main(["service", "on"]));`]);
+      process.exit(await main(["service", ${JSON.stringify(action)}]));`], env);
 
   test("is on when macOS refuses to add it because it is there already", async () => {
     expect(await refused(1)).toEqual({ code: 0, out: "enabled\n" });
@@ -247,6 +375,24 @@ onMac("the login item", () => {
   test("is an error when macOS refuses and it is not on", async () => {
     expect(await refused(0)).toEqual({ code: 1, out: expect.stringContaining("macOS refused to add the login item") });
     expect(await refused(2)).toEqual({ code: 1, out: expect.stringContaining("System Settings") });
+  });
+
+  // For macOS every copy of the app is the same one: it says "enabled" to each, and any of them can turn off the one that runs.
+  test.if(hasServices)("macOS is not asked to remove it while another copy runs", async () => {
+    await startService("/bin/sleep", "600");
+    expect(await refused(1, "off")).toEqual({ code: 0, out: expect.stringMatching(/Another copy of vindu is in use[^]*\nenabled\n$/) });
+  });
+
+  test("macOS is not asked to remove it when the installer put another copy in place, also while that one does not run", async () => {
+    const { home, app, install } = installed("not found");
+    expect((await install()).code).toBe(0);
+    const { code, out } = await refused(1, "off", { HOME: home, PATH: `${home}/fakes:${process.env.PATH}` });
+    expect([code, out]).toEqual([0, expect.stringMatching(/^Another copy of vindu[^]*\nenabled\n$/)]);
+    expect(out).toContain(app);
+  });
+
+  test.if(isNameFree)("without another copy it is asked", async () => {
+    expect(await refused(1, "off")).toEqual({ code: 1, out: expect.stringContaining("macOS refused to remove the login item") });
   });
 });
 
@@ -287,7 +433,8 @@ describe("after-install.sh", () => {
     expect(calls()).toEqual([...once, ...once]);
   });
 
-  test("puts the second app beside this one and replaces an older one, before the login items are turned on", async () => {
+  // With ditto, which only a Mac has.
+  test.if(process.platform === "darwin")("puts the second app beside this one and replaces an older one, before the login items are turned on", async () => {
     const { install, app, home, calls } = installed("not found");
     const carried = join(app, "Contents/Helpers/VinduPersonal.app/Contents/MacOS");
     mkdirSync(carried, { recursive: true });
@@ -476,7 +623,7 @@ onMac("the machine test", () => {
     script(join(root, "part"), `set -euo pipefail\ncd ${root}; root=$PWD work=$PWD/work PATH=$PWD:$PATH
 say() { :; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
-admin() { zsh -c "\${1//\\/usr\\/bin\\/log/$root/log}"; }
+admin() { case $1 in "/usr/bin/log show "*) ;; *) fail "not for this Mac: $1" ;; esac; zsh -c "\${1//\\/usr\\/bin\\/log/$root/log}"; }
 ${part}`);
     return { ...(await run([join(root, "part")])), picture: existsSync(join(root, "dist/macos-test.png")) };
   }

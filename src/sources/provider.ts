@@ -26,4 +26,20 @@ export async function callProvider(fetch: Fetch, provider: string, url: string, 
   }
 }
 
+/** What the clock shows there: year, month, day, hour and minute, each with its zeros. */
+export function localTime(at: number, timeZone: string, provider: string): Record<string, string> {
+  let format;
+  try {
+    format = new Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  } catch {
+    throw unexpected(provider);
+  }
+  return Object.fromEntries(format.formatToParts(at * 1000).map(({ type, value }) => [type, value]));
+}
+
+/** The dates of the days in a by_day document: 30, oldest first, today last. */
+export function last30Days(today: string): string[] {
+  return Array.from({ length: 30 }, (_, i) => new Date(Date.parse(today) - (29 - i) * 86_400_000).toISOString().slice(0, 10));
+}
+
 export const unexpected = (provider: string) => new SourceProblem("error", `${provider} gave an answer that the runner does not understand. The next try is in an hour.`);

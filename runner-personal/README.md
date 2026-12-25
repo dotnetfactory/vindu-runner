@@ -1,6 +1,6 @@
 # Vindu Personal
 
-Not in version 0.1.0: the code is here to read, but no release has it yet.
+No release has it yet: the code is here to read.
 
 The part of vindu that reads Mail, Messages, Safari and app usage on a Mac. All four are off until you type `vindu source on <name>`.
 

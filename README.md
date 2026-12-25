@@ -37,13 +37,15 @@ Two sources are on after you connect the machine, and `git` too if you gave the 
 | `ai_tools` | The session logs of Claude Code and Codex, if this machine has them. It counts sessions and tokens, and takes the weekly limit of Codex | On from the start |
 | `git` | The times and first lines of your own commits, in the folders you name | `vindu source on git --folder <path>` |
 | `script` | What a program of your own prints | `vindu source on script --name <name> --path <file> --every <minutes>` |
-| `github` | Open pull requests and issues, and the newest workflow runs, through the sign-in of `gh` | `vindu source on github` |
-| `stripe` | Subscriptions, revenue and product names, with a restricted key that can only read | `vindu source on stripe` |
-| `analytics` | Visits of one Google Analytics property | `vindu source on analytics --property <id>` |
+| `github` | Open pull requests and issues, how many were opened, merged or closed on each of the last 30 days, and the newest workflow runs, through the sign-in of `gh` | `vindu source on github` |
+| `stripe` | Subscriptions, revenue, also for each of the last 30 days, and product names, with a restricted key that can only read | `vindu source on stripe` |
+| `analytics` | Visitors, sessions and page views of one Google Analytics property, also for each of the last 30 days | `vindu source on analytics --property <id>` |
 
 [`docs/permissions.md`](docs/permissions.md) says which permission GitHub, Stripe and Google Analytics need, why, and how to make the key.
 
 A program for `script` prints its numbers as JSON. [This one](https://www.vindu.day/help/push#script) is made to be copied.
+
+Nothing you turned on for one account goes to another. When you connect the machine again with the same account, everything stays as it was. With another account, or an account whose address has changed, the runner first turns off every source, forgets what it has not sent, and lists what was on and what to type for each. An account that was deleted and made again with the same address is another account. So is any account the first time you connect a machine again that a version before 0.1.1 connected. Your stored keys stay on the machine.
 
 `vindu status` shows what is on. `vindu source off <name>` stops a source. `vindu source remove <name>` stops it and deletes its data on the board.
 

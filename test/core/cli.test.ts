@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { uptime } from "node:os";
 import { join } from "node:path";
 import { FAKE, FakeServer } from "../../scripts/fake-server";
@@ -8,7 +8,7 @@ import { RUNNER_VERSION } from "../../src/protocol";
 import { sandbox } from "../../src/sandbox";
 import { sources as builtIn } from "../../src/sources";
 import { State } from "../../src/state";
-import { modes, newHome } from "./helpers";
+import { lockHeld, modes, newHome, walledOff } from "./helpers";
 
 setDefaultTimeout(60_000);
 
@@ -29,7 +29,8 @@ function setup() {
   const address = listener.url.origin;
   /** Runs one command to its end. `out` holds everything it printed. */
   async function vindu(args: string[], input = "") {
-    const child = Bun.spawn([process.execPath, ENTRY, ...args], { env: env(home), stdin: new Blob([input]), stdout: "pipe", stderr: "pipe" });
+    const command = [process.execPath, ENTRY, ...args];
+    const child = Bun.spawn(args[0] === "uninstall" ? walledOff(...command) : command, { env: env(home), stdin: new Blob([input]), stdout: "pipe", stderr: "pipe" });
     const [out, err] = await Promise.all([child.stdout.text(), child.stderr.text()]);
     return { code: await child.exited, out: out + err };
   }
@@ -43,7 +44,7 @@ function setup() {
   const paired = () => {
     state.writeTokens({ device: FAKE.deviceId, main: FAKE.main, deep: FAKE.deep });
     const first = { on: true, onSeq: 1, content: false };
-    state.writeConfig({ server: address, device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: { machine: first, ai_tools: first } });
+    state.writeConfig({ server: address, device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email, accountId: FAKE.accountId }, sources: { machine: first, ai_tools: first } });
   };
   return { home, server, vindu, service, state, paired, pair: () => vindu(["pair", "--server", address]) };
 }
@@ -132,6 +133,83 @@ describe("pair", () => {
     expect(state.config().sources).toEqual(others);
     expect(out).toContain("Turned on: machine.");
     expect(out).toContain("  vindu source on ai_tools\n");
+  });
+
+  test("another account: every source goes off, with its options and its text, and the way back is on the screen", async () => {
+    const { pair, vindu, paired, state, server, home } = setup();
+    paired();
+    await vindu(["source", "on", "git", "--folder", "/made-up/code"]);
+    await vindu(["source", "on", "calendar"]);
+    await vindu(["content", "on", "calendar"]);
+    await vindu(["secret", "set", "STRIPE_KEY"], "rk_made_up");
+    const before = state.config().sources;
+    // An earlier try with this account stopped between its two files
+    state.writeTokens({ device: "device-2", main: FAKE.main });
+    server.pairing = [{ ...(server.pairing[0] as object), deviceId: "device-3", name: "desk", email: "other@example.com", accountId: "account-2" }];
+    const { code, out } = await pair();
+    expect(code).toBe(0);
+    expect(state.config().device).toEqual({ id: "device-3", name: "desk", email: "other@example.com", accountId: "account-2" });
+    expect(state.config().sources).toEqual(Object.fromEntries(Object.entries(before).map(([name, { onSeq }]) => [name, { on: false, onSeq, content: false }])));
+    expect(out).toContain("Connected as desk to the board of other@example.com.");
+    expect(out).toContain(`Before, this machine was connected to the board of ${FAKE.email} at http://127.0.0.1:`);
+    expect(out).toContain("Turned off: machine, ai_tools, git, calendar.");
+    expect(out).toContain("Turned on: nothing yet.");
+    expect(out).toContain("  vindu source on git --folder <path>\n      before: /made-up/code\n");
+    expect(out).toContain("  vindu source on calendar\n      before: with text. For that also: vindu content on calendar\n");
+    expect(out).toContain("  vindu source on machine\n");
+    expect(modes(home)).toContain("secrets.json 600"); // a key sends nothing by itself
+
+    // The options that were typed for the other board do not come back by themselves
+    expect((await vindu(["source", "on", "git"])).out).toContain("Name a folder");
+    // From here on this is the machine's own account
+    await vindu(["source", "on", "machine"]);
+    const { sources } = state.config();
+    expect((await pair()).out).toContain("Turned on: machine.");
+    expect(state.config().sources).toEqual(sources);
+  });
+
+  const again = (server: FakeServer, change: object) => (server.pairing = [{ ...(server.pairing[0] as object), deviceId: "device-2", ...change }]);
+  for (const [what, before, change] of [
+    ["an account that was deleted and made again with the same address", FAKE.accountId, { accountId: "account-2" }],
+    ["a machine that a version before 0.1.1 connected", undefined, {}],
+    ["a server that does not say which account it is", undefined, { accountId: undefined }],
+  ] as const)
+    test(`${what}: every source goes off`, async () => {
+      const { pair, paired, state, server } = setup();
+      paired();
+      const { device, ...config } = state.config();
+      state.writeConfig({ ...config, device: { ...device!, accountId: before } });
+      again(server, change);
+      const { code, out } = await pair();
+      expect(code).toBe(0);
+      expect(Object.values(state.config().sources).map(({ on }) => on)).toEqual([false, false]);
+      expect(out).toContain(`connected to the board of ${FAKE.email} at http://127.0.0.1:`);
+      expect(out).toContain("another account, or one of which vindu cannot tell that it is the same");
+      expect(out).toContain("Turned off: machine, ai_tools.");
+      expect(out).not.toContain("account-");
+    });
+
+  test("another server with the same address of the account: the running service sends it nothing until it is typed", async () => {
+    const { pair, vindu, service, paired, state, server } = setup();
+    paired();
+    service();
+    await until("a push to the first server", () => server.to("/push").length > 0);
+    const other = new FakeServer();
+    other.pairing.shift();
+    const listener = other.listen();
+    cleanUp.push(() => listener.stop(true));
+    const { out } = await vindu(["pair", "--server", listener.url.origin]);
+    expect(out).toContain("Turned off: machine, ai_tools.");
+    await until("a contact with the new server", () => other.to("/runner/next").length > 0);
+    await Bun.sleep(4_000); // longer than the service waits before a push
+    expect(other.to("/push")).toEqual([]);
+    expect(other.to("/runner/next")[0].body.sources.filter(({ state }: { state: string }) => state !== "off")).toEqual([]);
+    await vindu(["source", "on", "machine"]);
+    await until("a push to the new server", () => other.to("/push").length > 0);
+    expect(Object.keys(other.to("/push")[0].body.sources)).toEqual(["machine"]);
+
+    expect((await pair()).out).toContain("Turned off: machine."); // and back
+    expect(state.config().sources.machine.on).toBe(false);
   });
 
   test("the first pairing leaves a source off that was turned off before it", async () => {
@@ -250,7 +328,10 @@ describe("secret set", () => {
     let screen = "";
     const terminal = new Bun.Terminal({ cols: 80, rows: 24, data: (_, data) => void (screen += new TextDecoder().decode(data)) });
     cleanUp.push(() => terminal.close());
-    const child = Bun.spawn([process.execPath, ENTRY, "secret", "set", "STRIPE_KEY"], { env: env(home), terminal });
+    // Slow after each text it writes, so the answer comes right behind the question
+    const slow = join(home, "slow.ts");
+    writeFileSync(slow, `const { stdout } = process, write = stdout.write.bind(stdout); stdout.write = (...text) => (write(...text), Bun.sleepSync(300), true);`);
+    const child = Bun.spawn([process.execPath, "--preload", slow, ENTRY, "secret", "set", "STRIPE_KEY"], { env: env(home), terminal });
     await until("the question", () => screen.includes("STRIPE_KEY"));
     terminal.write("made-upx\x7f\r");
     expect(await child.exited).toBe(0);
@@ -527,13 +608,105 @@ describe("uninstall", () => {
     const { vindu, paired, state, home } = setup();
     paired();
     mkdirSync(join(home, ".local/bin"), { recursive: true });
-    writeFileSync(join(home, ".local/bin/vindu"), "the program");
+    symlinkSync(process.execPath, join(home, ".local/bin/vindu"));
     // On Linux without systemd this ends with a sentence about the service; the folder must be gone all the same.
     const { out } = await vindu(["uninstall"], "y\n");
     expect(existsSync(state.dir)).toBe(false);
     expect(existsSync(join(home, ".local/bin/vindu"))).toBe(false);
     expect(existsSync(home)).toBe(true);
     expect(out).toContain("stays on the board");
+  });
+
+  test("changes nothing and asks nothing when the command vindu leads to another copy, and says how that one is removed", async () => {
+    const { vindu, paired, state, home } = setup();
+    paired();
+    const installed = join(home, ".local/bin/vindu");
+    mkdirSync(join(home, ".local/bin"), { recursive: true });
+    writeFileSync(installed, "another program");
+    const before = modes(home);
+    const { code, out } = await vindu(["uninstall"], "y\n");
+    expect([code, out]).toEqual([1, expect.stringContaining(`${installed}\n`)]);
+    expect(out).toContain("vindu uninstall");
+    expect(out).not.toMatch(/\[y\/N\]|deleted/);
+    expect([modes(home), readFileSync(installed, "utf8")]).toEqual([before, "another program"]);
+    expect(state.tokens()).toBeDefined();
+
+    // A link that leads nowhere stands for no copy
+    rmSync(installed);
+    symlinkSync(join(home, "gone"), installed);
+    await vindu(["uninstall"], "y\n");
+    expect(existsSync(state.dir)).toBe(false);
+  });
+
+  // What install.sh does in another window, before the service of the new copy runs
+  for (const place of ["the same folder", "another folder", "no folder yet"])
+    test(`changes nothing when the installer worked while the question stood there: ${place}`, async () => {
+      const { paired, state, home } = setup();
+      paired();
+      const command = join(home, ".local/bin/vindu");
+      const [program, other] = ["program", "other"].map((name) => join(home, name));
+      const lead = (to: string) => (rmSync(command, { force: true }), symlinkSync(to, command));
+      mkdirSync(join(home, ".local/bin"), { recursive: true });
+      copyFileSync(process.execPath, program);
+      lead(program);
+      const before = modes(home);
+      const child = Bun.spawn(walledOff(program, ENTRY, "uninstall"), { env: env(home), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      cleanUp.push(() => child.kill());
+      let out = "";
+      const read = (async () => {
+        for await (const part of child.stdout) out += new TextDecoder().decode(part);
+      })();
+      await until("the question", () => out.includes("[y/N]"));
+      if (place === "another folder") {
+        copyFileSync(process.execPath, other);
+        lead(other);
+      } else {
+        renameSync(program, join(home, "old"));
+        if (place === "the same folder") copyFileSync(process.execPath, program);
+      }
+      child.stdin.write("y\n");
+      child.stdin.end();
+      const err = await child.stderr.text();
+      await read;
+      expect([await child.exited, err]).toEqual([1, expect.stringContaining(`${place === "another folder" ? command : program}\n`)]);
+      expect(err).toContain("nothing was changed");
+      expect(out).not.toContain("deleted");
+      expect(modes(home)).toEqual(before);
+      expect(state.tokens()).toBeDefined();
+      expect(lstatSync(command).isSymbolicLink()).toBe(true);
+    });
+
+  test("changes nothing while the installer works, and a crash of that one frees the lock", async () => {
+    const { vindu, paired, state, home } = setup();
+    paired();
+    const { release } = await lockHeld(home);
+    const before = modes(home);
+    const start = Date.now();
+    const { code, out } = await vindu(["uninstall"], "y\n");
+    expect([code, out]).toEqual([1, expect.stringContaining("nothing was changed")]);
+    expect(out).toContain("being installed");
+    expect(out).not.toContain("deleted");
+    expect(Date.now() - start).toBeLessThan(15_000);
+    expect(modes(home)).toEqual(before);
+
+    await release();
+    await vindu(["uninstall"], "y\n");
+    expect(existsSync(state.dir)).toBe(false);
+    // No file of the lock stays. macOS makes Library; bun makes .bun when it runs the source, the built command does not
+    expect(readdirSync(home).filter((name) => !["Library", ".bun"].includes(name))).toEqual([]);
+  });
+
+  test("waits for an installer, and then sees what that one has put in place", async () => {
+    const { vindu, paired, state, home } = setup();
+    paired();
+    const { release } = await lockHeld(home);
+    const uninstall = vindu(["uninstall"], "y\n");
+    await Bun.sleep(2000);
+    mkdirSync(join(home, ".local/bin"), { recursive: true });
+    writeFileSync(join(home, ".local/bin/vindu"), "the new program");
+    await release();
+    expect(await uninstall).toEqual({ code: 1, out: expect.stringMatching(/installed on this machine just now[^]*nothing was changed/) });
+    expect(state.tokens()).toBeDefined();
   });
 
   test("on Linux it stops and removes the systemd unit", () => {

@@ -47,7 +47,7 @@ export function readItems(state: State): LocalItem[] {
 /** The data of this collector was deleted on the board since its yes. Only a new yes lets data in again. */
 export const isDeleted = ({ kind, name, approvedAt }: Pick<ItemRecord, "kind" | "name" | "approvedAt">, { sources }: RunState) => kind === "collector" && (sources[sourceNameOf(name)]?.blockedSeq ?? -1) >= approvedAt;
 
-/** Those that go on without another yes, also after pairing again. */
+/** Those that go on without another yes, also after pairing again with the same account. */
 export function activeItems(state: State): LocalItem[] {
   const now = state.run();
   return readItems(state).filter((item) => item.state === "approved" && !isDeleted(item, now));
@@ -214,7 +214,11 @@ export async function approve(state: State, wanted?: string): Promise<number> {
     const answer = await client.call("POST", `/runner/items/${id}`, { token, body: { sha256, state: "approved" } });
     if (answer.status === 409) return say(`${name} was changed or removed on the board in the meantime, so nothing was stored. Look again: vindu approve ${name}`), false;
     if (answer.status >= 400 && answer.status < 500) return say(`${name} was not approved. ${explain(answer)}`), false;
+    const isOther = () => state.config().device?.id !== config.device!.id && (say(`This machine was connected again in the meantime, so nothing was stored. Look again: vindu approve`), true);
+    if (isOther()) return false;
     storeApproved(state, item, seconds());
+    // `vindu pair` writes its settings and then deletes what is stored. So what it did not delete was stored after its settings, and is seen here
+    if (isOther()) return state.forgetItem(id), false;
     say(`${name} is approved.${isOk(answer) ? "" : " The board hears of it when the runner reaches it."}`);
     const problem = now.sandbox?.problem;
     if (problem) say(`It does not run yet: ${problem}`);
