@@ -17,15 +17,16 @@ export type Config = {
   device?: { id: string; name: string; email: string; accountId?: string };
   sources: Record<string, SourceSettings>;
 };
-/** `device` is the one they were made for. `deep` is for the second program on a Mac, from M4. */
-export type Tokens = { device: string; main: string; deep?: string };
+/** `device` and `server` are the ones they were made for. 0.1.0 and 0.1.1 did not store `server`. `deep` is for the second program on a Mac, from M4. */
+export type Tokens = { device: string; server?: string; main: string; deep?: string };
 export type Secrets = Record<string, string>;
 
 /**
  * What the owner said about one item of the board. Its bytes lie beside it, and `sha256` is the hash that he approved.
  * `removed`: he took it back, and the server may not know it yet. `approvedAt` is the Unix second, always later than for the last item of this name.
+ * `account` is whose board he said it for, see accountOf. 0.1.0 and 0.1.1 did not store it: such a yes counts for nobody, and is asked again.
  */
-export type ItemRecord = { id: string; kind: ItemKind; name: string; sha256: string; approvedAt: number; state: "approved" | "removed" };
+export type ItemRecord = { account: string; id: string; kind: ItemKind; name: string; sha256: string; approvedAt: number; state: "approved" | "removed" };
 
 /** What the service knows about one source, or about one collector under the first part of its keys. */
 export type SourceRun = {
@@ -50,6 +51,8 @@ export const accountOf = ({ server, device }: Config) => device && `${device.ema
 
 export type RunState = {
   pid?: number;
+  /** The version of that program. Missing when one before 0.1.3 wrote this file. */
+  version?: string;
   /** The device that the rest is about. */
   device?: string;
   /** Its account, see accountOf. Missing when version 0.1.0 wrote this file. */
@@ -74,9 +77,10 @@ export class State {
   config = (): Config => this.read("config.json") ?? { server: DEFAULT_SERVER, sources: {} };
   tokens = (): Tokens | undefined => this.read("tokens.json");
   /** None when the two files are of different pairings: "vindu pair" writes one after the other and can stop in between, and a token goes only to the server that made it. */
-  tokensOf = ({ device }: Config): Tokens | undefined => {
+  tokensOf = ({ server, device }: Config): Tokens | undefined => {
     const tokens = this.tokens();
-    return device && tokens?.device === device.id ? tokens : undefined;
+    // One without a server is from an older version. It counts, so that an update keeps the machine connected: each new pairing names it
+    return device && tokens?.device === device.id && (tokens.server ?? server) === server ? tokens : undefined;
   };
   secrets = (): Secrets => this.read("secrets.json") ?? {};
   /** The service makes this file again, so a damaged one counts as none. */
@@ -101,14 +105,15 @@ export class State {
   writeTokens = (tokens: Tokens) => this.write("tokens.json", tokens);
   writeSecrets = (secrets: Secrets) => this.write("secrets.json", secrets);
 
-  /** Damaged ones are left out. The board still knows them, so "vindu approve" asks about them again. */
-  itemRecords(): ItemRecord[] {
+  /** Those of this account, see accountOf. Damaged ones are left out. The board still knows them, so "vindu approve" asks about them again. */
+  itemRecords(account: string | undefined): ItemRecord[] {
+    if (!account) return [];
     const dir = join(this.dir, "items");
     const names = existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")).sort() : [];
     return names.flatMap((name) => {
       try {
         const record: ItemRecord = this.read(`items/${name}`);
-        return `${record.id}.json` === name && (record.state === "approved" || record.state === "removed") ? record : [];
+        return `${record.id}.json` === name && record.account === account && (record.state === "approved" || record.state === "removed") ? record : [];
       } catch {
         return [];
       }

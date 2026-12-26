@@ -13,7 +13,7 @@ export { PRIVATE_FOLDERS } from "./folders"; // the board names them too
 
 const EVERY_SEC = 900;
 const DAYS = 84;
-/** The account has room for 500 keys in all. */
+/** The account has room for 1,000 keys in all. */
 const MAX_REPOS = 100;
 const AT_ONCE = 4;
 /** Git takes the time of a commit before the message is typed, so a commit can appear this much later. */

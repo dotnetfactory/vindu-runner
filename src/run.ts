@@ -3,7 +3,7 @@ import { runAction } from "./actions";
 import { Client, explain, isOk, Waits, type Answer, type Fetch } from "./client";
 import { collectorSource } from "./collectors";
 import { readItems, type LocalItem } from "./items";
-import { LIMITS, sourceOf, type Command, type PushResponse, type SourceState } from "./protocol";
+import { LIMITS, RUNNER_VERSION, sourceOf, type Command, type PushResponse, type SourceState } from "./protocol";
 import { fits, Queue, type Batch } from "./queue";
 import type { Sandbox } from "./sandbox";
 import { repeat, type Clock } from "./schedule";
@@ -44,7 +44,7 @@ type Paired = Config & { device: NonNullable<Config["device"]> };
 /** One pairing, until the machine is removed (gives true), paired again or uninstalled. */
 async function connected({ state, sources, clock, random, fetch, notify = notifier(), signal, sandbox, program = runProgram }: Parts, config: Paired, token: string, last: RunState, checked: Promise<string | undefined>) {
   const { id } = config.device;
-  const account = accountOf(config);
+  const account = accountOf(config)!;
   const client = new Client(config.server, clock, fetch);
   const queue = new Queue();
   const over = new AbortController();
@@ -56,7 +56,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
   const isSame = last.account === account;
   const known = last.device === id && (isSame || last.account === undefined);
   const now: RunState = known ? last : { noticeAt: last.noticeAt, sources: Object.fromEntries(Object.entries(last.sources).map(([name, { memory, blockedSeq }]) => [name, { memory: isSame ? memory : undefined, blockedSeq }])) };
-  Object.assign(now, { pid: process.pid, device: id, account, sandbox: undefined });
+  Object.assign(now, { pid: process.pid, version: RUNNER_VERSION, device: id, account, sandbox: undefined });
 
   /** `config` as it is in the file, without the collectors. */
   let typed = config;
@@ -97,7 +97,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
   function readSettings() {
     let fresh: [Config, Record<string, string>, LocalItem[]];
     try {
-      fresh = [state.config(), state.secrets(), readItems(state)];
+      fresh = [state.config(), state.secrets(), readItems(state, account)];
     } catch {
       return; // half edited by hand: the last good ones stay
     }
@@ -275,7 +275,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
   function obey(command: Partial<Command> | null) {
     if (command?.kind === "run_action" && command.id) {
       const isReady = !!now.sandbox && !now.sandbox.problem;
-      void runAction(command as Command, isReady, { state, client, token, clock, random, program, log, signal: over.signal }).catch(() => log("An action stopped with an unexpected error."));
+      void runAction(command as Command, isReady, { state, account, client, token, clock, random, program, log, signal: over.signal }).catch(() => log("An action stopped with an unexpected error."));
       return;
     }
     if (command?.kind !== "remove_item" || !(command.expiresAt! >= seconds())) return;

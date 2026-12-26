@@ -2,14 +2,14 @@ import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FAKE, FakeServer } from "../../scripts/fake-server";
-import { readItems, removeHere, storeApproved } from "../../src/items";
+import { readItems } from "../../src/items";
 import type { Command, ItemReport } from "../../src/protocol";
 import { run } from "../../src/run";
 import { sandbox as builtIn, SHIPPED } from "../../src/sandbox";
 import type { Source } from "../../src/sources";
 import { State } from "../../src/state";
 import { FakeClock, newHome } from "../core/helpers";
-import { action, collector, FakeSandbox, item } from "./helpers";
+import { action, collector, FakeSandbox, item, remove, store } from "./helpers";
 
 setDefaultTimeout(60_000);
 
@@ -35,7 +35,7 @@ function machine(...approved: ReturnType<typeof item>[]) {
     const aborted = new Promise<never>((_, reject) => init.signal!.addEventListener("abort", () => reject(new Error("aborted"))));
     return Promise.race([server.fetch(new Request(url, init)), aborted]);
   };
-  const approve = (one: ReturnType<typeof item>) => (server.items.push({ ...one, state: "approved" }), storeApproved(state, one, seconds()));
+  const approve = (one: ReturnType<typeof item>) => (server.items.push({ ...one, state: "approved" }), store(state, one, seconds()));
   approved.forEach(approve);
   const print = (value: object) => void (sandbox.answer = () => ({ out: JSON.stringify(value) }));
   print({ points: [{ key: "reading_list.finished", ts: seconds(), value: 3 }] });
@@ -148,7 +148,7 @@ describe("an approved collector", () => {
     expect(m.lastReport().items).toEqual([{ id: "item-1", name: "reading-list", sha256: one.sha256, state: "changed" }]);
     await m.clock.advance(HOUR);
     expect(m.ran()).toEqual(["one"]);
-    storeApproved(m.state, one, m.seconds());
+    store(m.state, one, m.seconds());
     await m.clock.advance(5 * SEC);
     expect(m.ran()).toEqual(["one", "one"]);
     expect(m.lastReport().items[0].state).toBe("approved");
@@ -185,7 +185,7 @@ describe("an approved collector", () => {
     m.offline(true);
     m.start();
     await m.clock.advance(MIN);
-    removeHere(m.state, "reading-list");
+    remove(m.state, "reading-list");
     await m.clock.advance(5 * SEC);
     m.offline(false);
     await m.clock.advance(10 * MIN);
@@ -203,10 +203,43 @@ describe("an approved collector", () => {
     await m.clock.advance(HOUR);
     expect(m.ran()).toHaveLength(runs);
     m.server.requests.length = 0;
-    storeApproved(m.state, one, m.seconds());
+    store(m.state, one, m.seconds());
     await m.clock.advance(5 * SEC);
     expect(m.ran()).toHaveLength(runs + 1);
     expect(m.pushes()[0].sources.reading_list).toBe(readItems(m.state)[0].approvedAt);
+  });
+});
+
+describe("a yes counts for one account only", () => {
+  for (const [what, account] of Object.entries({
+    "another account": `${FAKE.email} (device-2) at https://www.vindu.day`,
+    "another server": `${FAKE.email} (${FAKE.deviceId}) at http://localhost:3000`,
+    "no account, as 0.1.0 and 0.1.1 stored it": undefined,
+  }))
+    test(`${what}: the item does not run and is not reported`, async () => {
+      const m = machine(one);
+      const file = join(m.state.dir, "items/item-1.json");
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), account }));
+      m.start();
+      await m.clock.advance(20 * MIN);
+      expect([m.ran(), m.pushes(), m.lastReport().items]).toEqual([[], [], []]);
+    });
+
+  // The settings are read before the items, and `vindu pair` and `vindu approve` can both work in between
+  test("the runner still connected to the account before does not take the item of the new one", async () => {
+    const m = machine(one);
+    const other = item("item-2", { ...collector, version: 2 }, "two");
+    m.start();
+    await m.clock.advance(MIN);
+    expect(m.ran()).toEqual(["one"]);
+    const before = m.state.config();
+    const config = { ...before, device: { ...before.device!, id: "device-2" } };
+    m.state.writeConfig(config);
+    store(m.state, other, m.seconds());
+    m.state.config = () => before; // what it has read already
+    await m.clock.advance(20 * MIN);
+    expect(m.ran()).not.toContain("two");
+    expect(m.lastReport().items.map(({ id }: { id: string }) => id)).toEqual(["item-1"]);
   });
 });
 
@@ -262,7 +295,7 @@ describe("removing", () => {
     m.start();
     await m.clock.advance(5 * SEC);
     m.offline(true);
-    removeHere(m.state, "reading-list");
+    remove(m.state, "reading-list");
     await m.clock.advance(MIN);
     m.restart();
     await m.clock.advance(MIN);
@@ -277,7 +310,7 @@ describe("removing", () => {
 
   test("a report that was refused does not count as told", async () => {
     const m = machine(one);
-    removeHere(m.state, "reading-list");
+    remove(m.state, "reading-list");
     m.server.reply("/runner/next", 402);
     m.start();
     await m.clock.advance(MIN);

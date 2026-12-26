@@ -10,7 +10,7 @@ import { isShipped } from "./sandbox";
 import { folderProblem, mayCall } from "./sandbox/deny";
 import { realClock } from "./schedule";
 import type { Where } from "./sources/folders";
-import type { ItemRecord, RunState, Secrets, State } from "./state";
+import { accountOf, type ItemRecord, type RunState, type Secrets, type State } from "./state";
 
 const hashOf = (bytes: Buffer) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 
@@ -32,9 +32,9 @@ export function approvedText(state: State, { id, sha256 }: Pick<ItemRecord, "id"
   return copy && hashOf(copy) === sha256 ? copy.toString() : undefined;
 }
 
-/** Every item with its state at this moment. `manifest` only for an approved one. */
-export function readItems(state: State): LocalItem[] {
-  return state.itemRecords().map((record) => {
+/** Every item of this account with its state at this moment. `manifest` only for an approved one. */
+export function readItems(state: State, account = accountOf(state.config())): LocalItem[] {
+  return state.itemRecords(account).map((record) => {
     if (record.state === "removed") return record;
     if (!isShipped(record.kind)) return { ...record, state: "unavailable" };
     const text = approvedText(state, record);
@@ -48,22 +48,23 @@ export function readItems(state: State): LocalItem[] {
 export const isDeleted = ({ kind, name, approvedAt }: Pick<ItemRecord, "kind" | "name" | "approvedAt">, { sources }: RunState) => kind === "collector" && (sources[sourceNameOf(name)]?.blockedSeq ?? -1) >= approvedAt;
 
 /** Those that go on without another yes, also after pairing again with the same account. */
-export function activeItems(state: State): LocalItem[] {
+export function activeItems(state: State, account?: string): LocalItem[] {
   const now = state.run();
-  return readItems(state).filter((item) => item.state === "approved" && !isDeleted(item, now));
+  return readItems(state, account).filter((item) => item.state === "approved" && !isDeleted(item, now));
 }
 
-export function storeApproved(state: State, { id, kind, name, payload, sha256 }: Item, seconds: number) {
-  const same = state.itemRecords().filter((r) => r.name === name);
+/** `account` is the one whose board the text came from. The machine can be connected to another one by now. */
+export function storeApproved(state: State, account: string, { id, kind, name, payload, sha256 }: Item, seconds: number) {
+  const same = state.itemRecords(account).filter((r) => r.name === name);
   // First, so a crash in between leaves none rather than two.
   for (const old of same) if (old.id !== id && old.state === "approved") state.forgetItem(old.id);
   const approvedAt = Math.max(seconds, ...same.map((r) => r.approvedAt + 1));
-  state.writeItem({ id, kind, name, sha256, approvedAt, state: "approved" }, Buffer.from(payload));
+  state.writeItem({ account, id, kind, name, sha256, approvedAt, state: "approved" }, Buffer.from(payload));
 }
 
-/** Stops the item and deletes its copy. The record stays until the server knows. False when there is none. */
-export function removeHere(state: State, name: string): boolean {
-  const records = state.itemRecords().filter((r) => r.name === name && r.state === "approved");
+/** Stops the items of this account with this name or this id, and deletes their copies. The record stays until the server knows. False when there is none. */
+export function removeHere(state: State, account: string | undefined, { id, name }: { id: string; name?: undefined } | { name: string; id?: undefined }): boolean {
+  const records = state.itemRecords(account).filter((r) => (r.id === id || r.name === name) && r.state === "approved");
   for (const record of records) state.writeItem({ ...record, state: "removed" });
   return records.length > 0;
 }
@@ -161,11 +162,12 @@ export async function approve(state: State, wanted?: string): Promise<number> {
   const config = state.config();
   const token = state.tokensOf(config)?.main;
   if (!config.device || !token) throw new Error("This machine is not connected to a board. Type `vindu pair`.");
+  const account = accountOf(config)!;
   const client = new Client(config.server, realClock);
   const { status, body } = await client.call("GET", "/runner/items", { token });
   if (status !== 200 || !Array.isArray(body)) throw new Error(explain({ status: status === 200 ? 0 : status }));
 
-  const here = new Map(readItems(state).map((item) => [item.id, item]));
+  const here = new Map(readItems(state, account).map((item) => [item.id, item]));
   const now = state.run();
   const waits = ({ id }: Item) => {
     const item = here.get(id);
@@ -183,7 +185,7 @@ export async function approve(state: State, wanted?: string): Promise<number> {
   /** False when the item could not be asked about or stored. */
   async function ask(item: Item): Promise<boolean> {
     const { id, kind, name, payload, sha256 } = item;
-    const older = activeItems(state).some((item) => item.name === name && item.id !== id);
+    const older = activeItems(state, account).some((item) => item.name === name && item.id !== id);
     const goesOn = older ? ` The one you approved before goes on. To stop it: vindu remove ${name}` : "";
     const refuse = (why: string) => (say(`${name} was refused: ${why}\nNothing was asked, so it does not run.${goesOn}`), false);
     if (!isShipped(kind)) return refuse(NOT_SHIPPED[kind]);
@@ -191,7 +193,7 @@ export async function approve(state: State, wanted?: string): Promise<number> {
     if (!payload.isWellFormed() || hashOf(Buffer.from(payload)) !== sha256) return refuse("the text is not the one that the board has the checksum of.");
     const checked = checkItem(payload, item);
     if ("problem" in checked) return refuse(checked.problem);
-    if (state.itemRecords().some((r) => r.name === name && r.kind !== kind && r.state === "approved")) return refuse(`${kind === "action" ? "a collector" : "an action"} with this name is approved here. To remove that one: vindu remove ${name}`);
+    if (state.itemRecords(account).some((r) => r.name === name && r.kind !== kind && r.state === "approved")) return refuse(`${kind === "action" ? "a collector" : "an action"} with this name is approved here. To remove that one: vindu remove ${name}`);
     const problem = checkPlaces(checked.manifest, { home: homedir(), platform: process.platform, secrets: state.secrets() });
     if (problem) return refuse(problem);
 
@@ -203,10 +205,11 @@ export async function approve(state: State, wanted?: string): Promise<number> {
     if (answer === "yes") return decide(item);
     if (answer !== "no" && answer !== "n") return say(`That was not a yes. ${name} still waits for your answer.`), true;
     const told = await client.call("POST", `/runner/items/${id}`, { token, body: { sha256, state: "rejected" } });
-    if (here.has(id)) removeHere(state, name); // approved once: the next report tells the board, also when this call did not
+    // Approved once, here or in another window meanwhile: the next report tells the board, also when this call did not
+    const wasApproved = removeHere(state, account, { id });
     const it = older ? `This new version of ${name}` : name;
     if (isOk(told)) return say(`${it} will not run.${goesOn}`), true;
-    return say(`${it} does not run.${goesOn}\nThe board does not know your answer yet: ${explain(told)}`), here.has(id);
+    return say(`${it} does not run.${goesOn}\nThe board does not know your answer yet: ${explain(told)}`), wasApproved;
   }
 
   async function decide(item: Item): Promise<boolean> {
@@ -214,10 +217,11 @@ export async function approve(state: State, wanted?: string): Promise<number> {
     const answer = await client.call("POST", `/runner/items/${id}`, { token, body: { sha256, state: "approved" } });
     if (answer.status === 409) return say(`${name} was changed or removed on the board in the meantime, so nothing was stored. Look again: vindu approve ${name}`), false;
     if (answer.status >= 400 && answer.status < 500) return say(`${name} was not approved. ${explain(answer)}`), false;
-    const isOther = () => state.config().device?.id !== config.device!.id && (say(`This machine was connected again in the meantime, so nothing was stored. Look again: vindu approve`), true);
+    const isOther = () => (state.config().device?.id !== config.device!.id || accountOf(state.config()) !== account) && (say(`This machine was connected again in the meantime, so nothing was stored. Look again: vindu approve`), true);
     if (isOther()) return false;
-    storeApproved(state, item, seconds());
-    // `vindu pair` writes its settings and then deletes what is stored. So what it did not delete was stored after its settings, and is seen here
+    storeApproved(state, account, item, seconds());
+    // `vindu pair` writes its settings and then deletes what is stored. So what it did not delete was stored after its settings, and is seen here.
+    // When this program ends before that, the yes stays there and counts for nothing: it names the account it was given for
     if (isOther()) return state.forgetItem(id), false;
     say(`${name} is approved.${isOk(answer) ? "" : " The board hears of it when the runner reaches it."}`);
     const problem = now.sandbox?.problem;

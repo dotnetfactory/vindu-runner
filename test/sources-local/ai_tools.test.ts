@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, mkdirSync, symlinkSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { aiTools } from "../../src/sources/ai-tools";
 import { newHome } from "../core/helpers";
-import { DAY, doc, HOUR, MIN, NOON, points, put, runner } from "./helpers";
+import { check, DAY, doc, HOUR, MIN, NOON, points, put, runAt, runner } from "./helpers";
 
 // Weeks and days are local, so the tests say where the machine is. NOON is 7:00 there.
 const zone = process.env.TZ;
@@ -51,6 +51,7 @@ test("names, types and units are those of the data model", async () => {
     ["ai_tools.codex.sessions", "series", "count", 300],
     ["ai_tools.codex.tokens", "series", "tokens", 300],
     ["ai_tools.usage", "latest", undefined, 300],
+    ["ai_tools.by_day", "latest", undefined, 300],
   ]);
 });
 
@@ -161,6 +162,154 @@ test("usage has this week and last week by local Mondays, and older logs are not
   expect(doc(nextWeek, "ai_tools.usage")).toMatchObject({ week_start: "2026-12-28", claude_code: { this_week: { sessions: 0, tokens: 0 }, last_week: { sessions: 1, tokens: 140 } } });
 });
 
+const day = (date: string, claude_code?: [number, number], codex?: [number, number]) => {
+  const count = ([sessions, tokens]: [number, number]) => ({ sessions, tokens });
+  return { date, ...(claude_code && { claude_code: count(claude_code) }), ...(codex && { codex: count(codex) }) };
+};
+
+test("by_day has the last 30 local days at the first run, and nothing before the oldest log of a tool", async () => {
+  const { claudeLog, codexLog, run } = machine();
+  const today = Date.UTC(2026, 11, 23, 5) / 1000; // 0:00 in New York
+  put(claudeLog("a.jsonl"), lines(claude(today - 29 * DAY - 1, "older", 1000), claude(today - 29 * DAY, "m1", 10), claude(today - 1, "m2", 20), claude(today, "m3", 40)));
+  put(claudeLog("b.jsonl"), lines(claude(today - DAY, "m4", 100)));
+  put(codexLog("r.jsonl"), lines(meta(today - 2 * DAY), tokens(today - 2 * DAY, 5, 5), tokens(today + HOUR, 6, 11)));
+  const first = await run(NOON);
+  const { days } = doc(first, "ai_tools.by_day");
+  expect(days).toHaveLength(30);
+  expect([days[0], days[1], ...days.slice(-3)]).toEqual([
+    day("2026-11-24", [0, 10]), day("2026-11-25", [0, 0]), day("2026-12-21", [0, 0], [1, 5]), day("2026-12-22", [1, 120], [0, 0]), day("2026-12-23", [0, 40], [0, 6]),
+  ]);
+
+  // The days move on. That a day had nothing stays known, also when the oldest log is no longer among them
+  put(claudeLog("c.jsonl"), lines(claude(NOON + 9 * DAY - 60, "m5", 7)));
+  const later = doc(await run(NOON + 9 * DAY), "ai_tools.by_day").days;
+  expect(later).toHaveLength(30);
+  expect([later[0], later.at(-1)]).toEqual([day("2026-12-03", [0, 0]), day("2027-01-01", [1, 7], [0, 0])]);
+});
+
+test("by_day begins with the oldest log, and is not sent without one", async () => {
+  const { home, claudeLog, run } = machine();
+  mkdirSync(join(home, ".claude/projects"), { recursive: true });
+  expect(doc(await run(NOON), "ai_tools.by_day")).toBeUndefined();
+  put(claudeLog("a.jsonl"), lines(claude(NOON + 60, "m1", 10)));
+  expect(doc(await run(NOON + FIVE), "ai_tools.by_day")).toEqual({ days: [day("2026-12-23", [1, 10])] });
+});
+
+test("a line from before the 30 days shows that the days after it had nothing", async () => {
+  const { claudeLog, run } = machine();
+  put(claudeLog("a.jsonl"), lines(claude(NOON - 40 * DAY, "m1", 1000), claude(NOON - 60, "m2", 10)));
+  const { days } = doc(await run(NOON), "ai_tools.by_day");
+  expect(days).toHaveLength(30);
+  expect([days[0], days.at(-1)]).toEqual([day("2026-11-24", [0, 0]), day("2026-12-23", [0, 10])]);
+});
+
+test("a log that rests since before the 30 days shows the same, and a later run claims nothing about the days it does not count", async () => {
+  const { home, claudeLog, codexLog, run } = machine();
+  put(claudeLog("a.jsonl"), lines(claude(NOON - 40 * DAY, "m1", 1000)), NOON - 40 * DAY);
+  mkdirSync(join(home, ".codex/sessions"), { recursive: true });
+  const { days } = doc(await run(NOON), "ai_tools.by_day");
+  expect([days.length, days[0]]).toEqual([30, day("2026-11-24", [0, 0])]);
+  // Somebody brings an old log back while the runner runs
+  put(codexLog("r.jsonl"), lines(meta(NOON - 2 * DAY), tokens(NOON - 2 * DAY, 5, 5), tokens(NOON + 60, 7, 12)));
+  expect(doc(await run(NOON + FIVE), "ai_tools.by_day").days.slice(-2)).toEqual([day("2026-12-22", [0, 0]), day("2026-12-23", [0, 0], [0, 7])]);
+});
+
+test("all accounts of a tool count, and a folder with two names or a copy of a log counts once", async () => {
+  const { home, claudeLog, codexLog, run } = machine();
+  const work = (name: string) => join(home, ".claude-work/projects/-made-up-secret-folder", name);
+  put(claudeLog("a.jsonl"), lines(claude(NOON - 90, "m1", 10)), NOON - 90);
+  put(work("b.jsonl"), lines(claude(NOON - 80, "m2", 20)));
+  put(work("a.jsonl"), lines(claude(NOON - 90, "m1", 10), claude(NOON - 70, "m3", 40))); // the same session went on in the other account
+  const session = lines(meta(NOON - 60), tokens(NOON - 50, 10, 10));
+  put(codexLog("r.jsonl"), session, NOON - 50);
+  put(join(home, ".codex-backup/sessions/2026/12/23/r.jsonl"), session);
+  mkdirSync(join(home, ".codex4"));
+  symlinkSync(join(home, ".codex/sessions"), join(home, ".codex4/sessions"));
+  symlinkSync(join(home, "nowhere"), join(home, ".codex5"));
+  put(join(home, ".claude.json"), "{}");
+  expect(points(await run(NOON))).toEqual({ "ai_tools.claude_code.sessions": 2, "ai_tools.claude_code.tokens": 70, "ai_tools.codex.sessions": 1, "ai_tools.codex.tokens": 10 });
+
+  appendFileSync(work("b.jsonl"), lines(claude(NOON + 60, "m4", 80)));
+  expect(points(await run(NOON + FIVE))).toEqual({ "ai_tools.claude_code.sessions": 0, "ai_tools.claude_code.tokens": 80, "ai_tools.codex.sessions": 0, "ai_tools.codex.tokens": 0 });
+});
+
+test("Codex: of copies in two accounts each event counts once, whichever copy goes on, also in both", async () => {
+  const { home, codexLog, run } = machine();
+  const [one, two] = [codexLog("r.jsonl"), join(home, ".codex2/sessions/2026/12/23/r.jsonl")];
+  const session = lines(meta(NOON - 60), tokens(NOON - 50, 10, 10));
+  put(one, session, NOON - 50);
+  put(two, session, NOON - 40);
+  let now = NOON;
+  const next = async () => {
+    const { "ai_tools.codex.sessions": sessions, "ai_tools.codex.tokens": count } = points(await run(now));
+    now += FIVE;
+    return [sessions, count];
+  };
+  const goOn = (log: string, last: number, total: number) => {
+    appendFileSync(log, lines(tokens(now - 60, last, total)));
+    utimesSync(log, now - 60, now - 60);
+  };
+  expect(await next()).toEqual([1, 10]);
+  goOn(one, 5, 15); // the copy that was the older one
+  expect(await next()).toEqual([0, 5]);
+  goOn(two, 7, 17); // now they are not the same any more
+  expect(await next()).toEqual([0, 7]);
+  goOn(one, 1, 16);
+  goOn(two, 2, 19);
+  expect(await next()).toEqual([0, 3]);
+  const whole = readFileSync(one, "utf8");
+  rmSync(one);
+  expect(await next()).toEqual([0, 0]);
+  put(one, session, now - 60); // comes back as it was at first, and then whole
+  expect(await next()).toEqual([0, 0]);
+  put(one, whole, now - 60);
+  expect(await next()).toEqual([0, 0]);
+  expect(doc(await run(now), "ai_tools.by_day").days.at(-1)).toEqual(day("2026-12-23", undefined, [1, 25]));
+});
+
+test("Claude Code: a session that went on in two accounts counts once, with the answers of both", async () => {
+  const { home, claudeLog, run } = machine();
+  const [one, two] = [claudeLog("a.jsonl"), join(home, ".claude2/projects/-made-up-secret-folder/a.jsonl")];
+  put(one, lines(claude(NOON - 90, "m1", 10), claude(NOON - 60, "m2", 20)));
+  put(two, lines(claude(NOON - 90, "m1", 10), claude(NOON - 50, "m3", 40)));
+  expect(points(await run(NOON))).toEqual({ "ai_tools.claude_code.sessions": 1, "ai_tools.claude_code.tokens": 70 });
+  appendFileSync(one, lines(claude(NOON + 60, "m4", 80)));
+  expect(points(await run(NOON + FIVE))).toEqual({ "ai_tools.claude_code.sessions": 0, "ai_tools.claude_code.tokens": 80 });
+});
+
+test("after an update a copy in a second account is no reason to send again what 0.1.1 had sent", async () => {
+  const { home, codexLog } = machine();
+  const [one, two] = [codexLog("r.jsonl"), join(home, ".codex2/sessions/2026/12/23/r.jsonl")];
+  const seen = lines(meta(NOON - 90), tokens(NOON - 60, 10, 10));
+  put(one, seen, NOON - 60);
+  put(two, seen + lines(tokens(NOON + 60, 5, 15)), NOON + 60);
+  const memory = { weeks: {}, ids: {}, logs: { [one]: { at: Buffer.byteLength(seen), begun: true, total: 10 } } };
+  const next = check("ai_tools", await aiTools({ home }).collect(runAt(NOON + FIVE, { since: NOON, memory })));
+  expect(points(next)).toEqual({ "ai_tools.codex.sessions": 0, "ai_tools.codex.tokens": 5 });
+  expect(doc(next, "ai_tools.by_day").days.at(-1)).toEqual(day("2026-12-23", undefined, [1, 15]));
+});
+
+test("after an update the 30 days are read with the next interval, and no point is sent twice or lost", async () => {
+  const { home, claudeLog } = machine();
+  const log = claudeLog("a.jsonl");
+  const seen = lines(claude(NOON - 20 * DAY, "m1", 1000), claude(NOON - 60, "m2", 10));
+  // "late" is of the interval before the update, and was written after the run that should have seen it
+  put(log, seen + lines("broken", claude(NOON - 1, "late", 7), claude(NOON + 60, "m3", 20)));
+  // What 0.1.1 and older left behind
+  const memory = { weeks: { "2026-12-21": { claude_code: { sessions: 0, tokens: 10 } } }, ids: { m2: NOON - 60 }, logs: { [log]: { at: Buffer.byteLength(seen), begun: true } } };
+  const collect = async (now: number) => check("ai_tools", await aiTools({ home }).collect(runAt(now, { slot: now - (now % FIVE), since: NOON, memory })));
+  expect(await collect(NOON + MIN)).toEqual({}); // the interval was sent before the update, and the memory stays
+  const next = await collect(NOON + FIVE);
+  expect(next.points).toEqual([
+    { key: "ai_tools.claude_code.sessions", ts: NOON, value: 0 },
+    { key: "ai_tools.claude_code.tokens", ts: NOON, value: 27 },
+  ]);
+  expect(next.note).toContain("1 line ");
+  expect(doc(next, "ai_tools.by_day").days).toHaveLength(21);
+  expect(doc(next, "ai_tools.by_day").days.at(-1)).toEqual(day("2026-12-23", [0, 37]));
+  expect(doc(next, "ai_tools.usage").claude_code.this_week.tokens).toBe(37);
+});
+
 test("a weekly percentage comes only from a log that holds a weekly limit, and ends when the limit starts again", async () => {
   const { claudeLog, codexLog, run } = machine();
   put(claudeLog("a.jsonl"), lines(claude(NOON - 80, "m1")));
@@ -226,18 +375,22 @@ test("no prompt, answer, file name or folder name is sent", async () => {
 
 test("the files with the tools' sign-in are never opened, also not through a link", async () => {
   const { home, claudeLog, codexLog } = machine();
-  const signIn = [".claude/.credentials.json", ".claude.json", ".codex/auth.json", ".config/gh/hosts.yml"].map((f) => join(home, f));
+  const signIn = [".claude/.credentials.json", ".claude-work/.credentials.json", ".claude.json", ".codex/auth.json", ".config/gh/hosts.yml"].map((f) => join(home, f));
   for (const file of signIn) put(file, '{"token":"made-up"}\n');
   put(claudeLog("a.jsonl"), lines(claude(NOON - 80, "m1")));
   put(codexLog("r.jsonl"), lines(meta(NOON - 90)));
+  const work = join(home, ".claude-work/projects/p/w.jsonl");
+  put(work, lines(claude(NOON - 80, "m2")));
+  symlinkSync(signIn[1], join(home, ".claude-work/projects/p/link.jsonl"));
   symlinkSync(signIn[0], claudeLog("link.jsonl"));
   symlinkSync(join(home, ".codex"), join(home, ".codex/sessions/link"));
   put(join(home, ".codex/more.jsonl"), "{}\n");
-  symlinkSync(signIn[2], codexLog("link.jsonl"));
+  symlinkSync(join(home, ".codex/auth.json"), codexLog("link.jsonl"));
 
   const child = Bun.spawnSync([process.execPath, join(import.meta.dir, "record-opens.ts")], { env: { PATH: process.env.PATH, HOME: home }, stderr: "inherit" });
   const opened: string[] = JSON.parse(child.stdout.toString());
   expect(opened).toContain(claudeLog("a.jsonl"));
+  expect(opened).toContain(work);
   expect(opened).toContain(codexLog("r.jsonl"));
   expect(opened).toContain("/usr/bin/true"); // the record sees programs too
   expect(opened.filter((path) => signIn.includes(path) || /link|more/.test(path))).toEqual([]);

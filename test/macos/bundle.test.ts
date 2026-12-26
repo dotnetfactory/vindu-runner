@@ -202,6 +202,22 @@ onMac("the app", () => {
     for (const file of [program, command, config]) expect(existsSync(file)).toBe(false);
   });
 
+  test("vindu service off in a second copy leaves the helper for the personal sources alone", async () => {
+    const { program } = copyOfApp();
+    const { home, app: other, install } = installed("not found");
+    const loginItem = join(dirname(program), "../../../VinduPersonal.app/Contents/MacOS/login-item");
+    mkdirSync(dirname(loginItem), { recursive: true });
+    script(loginItem, `echo "$*" >> "${home}/asked"`);
+    const off = () => run(walledOff(program, "service", "off"), { HOME: home });
+    expect((await off()).code).toBe(0); // no other copy yet
+    expect(readFileSync(join(home, "asked"), "utf8")).toBe("off\n");
+    rmSync(join(home, "asked"));
+
+    expect((await install()).code).toBe(0);
+    expect(await off()).toEqual({ code: 0, out: expect.stringContaining(`was left alone: ${other}/Contents/MacOS/vindu\n`) });
+    expect(existsSync(join(home, "asked"))).toBe(false);
+  });
+
   test("vindu uninstall keeps the settings and the new app when the installer works while the service ends", async () => {
     const { home, program } = copyOfApp();
     const config = join(home, ".vindu/config.json");
@@ -403,9 +419,16 @@ function installed(status: string) {
   const calls = join(home, "calls");
   for (const folder of ["MacOS", "Resources"]) mkdirSync(join(app, "Contents", folder), { recursive: true });
   cpSync(join(RUNNER, "macos/after-install.sh"), join(app, "Contents/Resources/after-install.sh"));
-  script(join(app, "Contents/MacOS/vindu"), `echo "vindu $*" >> "${calls}"\n[ "$*" != "service status" ] || echo "${status}"\n[ "$*" != "service on" ] || exit \${REFUSED:-0}`);
+  script(join(app, "Contents/MacOS/vindu"), `echo "vindu $*" >> "${calls}"\n[ "$*" != "service status" ] || echo "${status}"\n[ "$*" != "service on" ] || { [ -z "$REFUSED" ] || echo "refused, and why" >&2; exit \${REFUSED:-0}; }`);
   mkdirSync(join(home, "fakes"));
-  script(join(home, "fakes/launchctl"), `echo "launchctl $*" >> "${calls}"`);
+  // What launchd says of the service: PIDS are the numbers of its process, one for each look, "-" for none, and the last one stays.
+  // The first look is the one before the login item is added
+  script(join(home, "fakes/launchctl"), `[ "$1" = print ] || { echo "launchctl $*" >> "${calls}"; exit \${NO_KICK:-0}; }
+case $2 in */day.vindu.runner) ;; *) exit \${NOBODY:-0} ;; esac
+set -- \${PIDS-${status === "enabled" ? 7 : "- 7"}}; for i in $(cat "${home}/looks" 2>/dev/null); do [ $# -lt 2 ] || shift; done; echo x >> "${home}/looks"
+[ "\${1:--}" = - ] || printf '\\tpid = %s\\n' "$1"
+printf '\\tlast exit code = %s\\n' "\${EXIT:-(never exited)}"`);
+  script(join(home, "fakes/sleep"), "");
   return {
     home,
     app,
@@ -419,7 +442,7 @@ describe("after-install.sh", () => {
   test("puts the command in place, turns the login agent on, and starts no pairing", async () => {
     const { install, calls, command, home } = installed("not found");
     expect((await install()).code).toBe(0);
-    expect(calls()).toEqual(["vindu service status", "vindu service on"]);
+    expect(calls()).toEqual(["vindu service on"]);
     expect(statSync(command).mode & 0o777).toBe(0o755);
     await run([command, "source", "on", "git", "--folder", "/a b"]);
     expect(calls().at(-1)).toBe("vindu source on git --folder /a b");
@@ -429,8 +452,21 @@ describe("after-install.sh", () => {
   test("over an app that already runs, it starts the new program", async () => {
     const { install, calls } = installed("enabled");
     for (let i = 0; i < 2; i++) expect((await install()).code).toBe(0);
-    const once = ["vindu service status", "vindu service on", `launchctl kickstart -k gui/${process.getuid!()}/day.vindu.runner`];
+    const once = ["vindu service on", `launchctl kickstart -k gui/${process.getuid!()}/day.vindu.runner`];
     expect(calls()).toEqual([...once, ...once]);
+  });
+
+  // Seen on macOS 27: the login item was "not found", and the program of the old version ran on after the update
+  test("an old program that still runs is replaced, also when macOS knows no login item of it", async () => {
+    const { install, calls } = installed("not found");
+    expect((await install({ PIDS: "7" })).code).toBe(0);
+    expect(calls()).toEqual(["vindu service on", expect.stringContaining("launchctl kickstart -k")]);
+  });
+
+  test("a new program that macOS has started already is not started again", async () => {
+    const { install, calls } = installed("enabled");
+    expect((await install({ PIDS: "7 8" })).code).toBe(0);
+    expect(calls()).toEqual(["vindu service on"]);
   });
 
   // With ditto, which only a Mac has.
@@ -454,7 +490,7 @@ describe("after-install.sh", () => {
     mkdirSync(join(second, "Contents/MacOS"), { recursive: true });
     script(join(second, "Contents/MacOS/login-item"), `echo "login-item $*" >> "${join(home, "calls")}"`);
     expect((await install()).code).toBe(0);
-    expect(calls()).toEqual(["login-item off", "vindu service status", "vindu service on"]);
+    expect(calls()).toEqual(["login-item off", "vindu service on"]);
     expect(existsSync(second)).toBe(false);
   });
 
@@ -479,6 +515,44 @@ describe("after-install.sh", () => {
 
   test("fails when macOS refuses the login item", async () => {
     expect((await installed("not found").install({ REFUSED: "1" })).code).toBe(1);
+  });
+
+  test("a program that macOS cannot start asks for a restart, also after an update", async () => {
+    for (const status of ["not found", "enabled"]) {
+      const { code, out } = await installed(status).install({ PIDS: "", EXIT: "78: EX_CONFIG", NO_KICK: "1" });
+      expect([code, out]).toEqual([78, expect.stringContaining("Restart this Mac")]);
+    }
+  });
+
+  test("a login item that the person has turned off is named, with the place to allow it", async () => {
+    // As the real program does: it says where to allow it, and fails
+    const { code, out } = await installed("requires approval").install({ PIDS: "", REFUSED: "1" });
+    expect([code, out]).toEqual([78, expect.stringContaining("refused, and why")]);
+  });
+
+  test("a program that ends again and again is a failure, one that needs some seconds is not", async () => {
+    const many = Array.from({ length: 30 }, (_, i) => i + 1).join(" ");
+    expect((await installed("not found").install({ PIDS: many, EXIT: "1" })).code).toBe(1);
+    expect((await installed("not found").install({ PIDS: "1 2 3 4 5 6", EXIT: "78: EX_CONFIG" })).code).toBe(0);
+  });
+
+  test("an old program that macOS does not end is a failure", async () => {
+    expect((await installed("enabled").install({ NO_KICK: "1" })).code).not.toBe(0);
+  });
+
+  // Seen on macOS 27.0: started again after an update, the program was looked for in the app of the older version
+  test("when macOS cannot find the program, the login item is added anew before a restart is asked for", async () => {
+    const { install, calls } = installed("enabled");
+    // One look before, one after "service on", ten while it does not run, and then it does
+    const { code, out } = await install({ PIDS: `7 7 ${"- ".repeat(10)}8`, EXIT: "78" });
+    expect([code, out]).toEqual([0, expect.not.stringContaining("Restart this Mac")]);
+    expect(calls()).toEqual(["vindu service on", expect.stringContaining("kickstart -k"), "vindu service off", "vindu service on"]);
+    const never = await installed("enabled").install({ PIDS: "7 7 -", EXIT: "78" });
+    expect([never.code, never.out]).toEqual([78, expect.stringContaining("Restart this Mac")]);
+  });
+
+  test("it does not wait for the program when nobody is signed in at the screen", async () => {
+    expect((await installed("not found").install({ NOBODY: "1", PIDS: "" })).code).toBe(0);
   });
 });
 

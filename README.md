@@ -34,7 +34,7 @@ Two sources are on after you connect the machine, and `git` too if you gave the 
 | Source | Reads | Turn it on |
 |---|---|---|
 | `machine` | CPU, memory, disk, and the names and states of the services of your account | On from the start |
-| `ai_tools` | The session logs of Claude Code and Codex, if this machine has them. It counts sessions and tokens, and takes the weekly limit of Codex | On from the start |
+| `ai_tools` | The session logs of Claude Code and Codex, if this machine has them, also those of more accounts in folders such as `~/.claude2` and `~/.codex2`. It counts sessions and tokens, and takes the weekly limit of Codex | On from the start |
 | `git` | The times and first lines of your own commits, in the folders you name | `vindu source on git --folder <path>` |
 | `script` | What a program of your own prints | `vindu source on script --name <name> --path <file> --every <minutes>` |
 | `github` | Open pull requests and issues, how many were opened, merged or closed on each of the last 30 days, and the newest workflow runs, through the sign-in of `gh` | `vindu source on github` |

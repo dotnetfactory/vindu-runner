@@ -1,7 +1,7 @@
 // How this machine is doing: CPU, memory, disk and services.
 import { readFile, statfs } from "node:fs/promises";
 import { cpus as systemCpus, homedir, totalmem } from "node:os";
-import type { Definition } from "../protocol";
+import { type Definition, FIELD_VALUES } from "../protocol";
 import { realClock } from "../schedule";
 import { runProgram } from "./program";
 import { SourceProblem, shorten, type Source } from "./source";
@@ -9,7 +9,7 @@ import { SourceProblem, shorten, type Source } from "./source";
 const MAX_SERVICES = 100;
 const FIRST_READING_MS = 1_000;
 /** In the order they are sent. */
-const STATES = ["failed", "running", "idle"] as const;
+const STATES = FIELD_VALUES["machine.services items[].state"];
 type Service = { name: string; state: (typeof STATES)[number] };
 
 const series = (key: string, unit: string, label: string): Definition => ({ key: `machine.${key}`, type: "series", unit, label, intervalSec: 60 });

@@ -116,6 +116,17 @@ describe("from pairing to the board", () => {
     expect(m.points()).toHaveLength(1);
   });
 
+  test("nor when both servers gave the machine the same id", async () => {
+    const m = machine();
+    m.state.writeTokens({ device: FAKE.deviceId, server: "https://other.example.com", main: "vdd_of-another-server" });
+    m.start();
+    await m.clock.advance(HOUR);
+    expect(m.server.requests).toEqual([]);
+    m.state.writeTokens({ device: FAKE.deviceId, server: m.state.config().server, main: FAKE.main });
+    await m.clock.advance(5 * SEC);
+    expect(m.points()).toHaveLength(1);
+  });
+
   test("one point a minute, no minute skipped", async () => {
     const m = machine();
     m.start();

@@ -49,7 +49,7 @@ const say = (text: string) => console.log(text);
 const plain = (text: unknown) => String(text).replace(/[\x00-\x1f\x7f-\x9f]/g, "");
 const time = (seconds: number) => new Date(seconds * 1000).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" });
 /** Without this a signal ends the process at once, and the programs of the sources go on (see program.ts). */
-const endOnSignal = (code: number) => ["SIGTERM", "SIGINT"].forEach((signal) => process.on(signal, () => process.exit(code)));
+const endOnSignal = (code: number, ...more: NodeJS.Signals[]) => (["SIGTERM", "SIGINT", ...more] as const).forEach((signal) => process.on(signal, () => process.exit(code)));
 
 /** Runs one command and gives the exit code. The sources and the sandbox are parameters for the tests. */
 export async function main(argv: string[], sources: Source[] = builtIn, sandbox: Sandbox = realSandbox): Promise<number> {
@@ -127,13 +127,13 @@ async function pair(state: State, sources: Source[], args: string[]) {
   const now = state.run();
   const isOther = accountOf(old) !== accountOf(config);
   const wasOn = old.device && isOther ? Object.keys(old.sources).filter((name) => old.sources[name].on && !isBlocked(name, old, now)) : [];
-  const yeses = isOther ? state.itemRecords().filter((r) => r.state === "approved").map((r) => r.name) : [];
+  const yeses = isOther ? state.itemRecords(accountOf(old)).filter((r) => r.state === "approved").map((r) => r.name) : [];
   // A yes was for the board it was given for. With the same account and server everything stays as it was.
   if (isOther) state.forgetItems();
   if (!old.device) firstSources(config, sources);
   else if (isOther) config.sources = Object.fromEntries(Object.entries(old.sources).map(([name, { onSeq }]) => [name, { on: false, onSeq, content: false }]));
   // The settings last and in one step: they hold the account and what is on, and the new tokens count only together with them (tokensOf).
-  state.writeTokens({ device: deviceId, main: tokens.main, deep: tokens.deep });
+  state.writeTokens({ device: deviceId, server, main: tokens.main, deep: tokens.deep });
   state.writeConfig(config);
   // Again: `vindu approve`, open in another window, can have stored one before it saw the new settings (see decide in items.ts)
   if (isOther) state.forgetItems();
@@ -266,7 +266,7 @@ function typeHidden(question: string): Promise<string> {
 
 /** "vindu preview": one run of the sources that are on, or would be after pairing, or of the named one. It writes no file and calls no board. */
 async function show(state: State, sources: Source[], name: string | undefined, args: string[]): Promise<number> {
-  endOnSignal(130);
+  endOnSignal(130, "SIGHUP"); // a closed window. Not for "vindu run": nohup starts that one
   const started = seconds();
   const named = name === undefined ? undefined : settingsOf(state, sources, name);
   const config = named?.config ?? state.config(); // changed in memory only
@@ -297,7 +297,7 @@ async function show(state: State, sources: Source[], name: string | undefined, a
     ...Object.entries(secrets).flatMap(([name, secret]) => [[name, secret], [name, privateKey(secret)]]),
     ...Object.entries(state.tokens() ?? {}).map(([name, token]) => [`tokens.${name}`, token]),
   ]
-    .filter(([name, secret]) => secret && name !== "tokens.device") // that one is only an id
+    .filter(([name, secret]) => secret && name !== "tokens.device" && name !== "tokens.server") // these are no secrets
     .sort(([, a], [, b]) => b.length - a.length); // a key can start with another one
   const leaked = new Set<string>();
   const hide = (value: unknown): any => {
@@ -355,7 +355,8 @@ function status(state: State, sources: Source[], sandbox: Sandbox) {
     const about = now.device === config.device.id ? now : undefined; // else what is stored is about an earlier pairing
     say(`Machine:       ${config.device.name}, on the board of ${config.device.email}`);
     say(`Server:        ${config.server}`);
-    say(`Runner:        ${isRunning(state, now.pid) ? "running" : "not running"}`);
+    const isOld = now.version !== RUNNER_VERSION;
+    say(`Runner:        ${!isRunning(state, now.pid) ? "not running" : isOld ? `running, but still version ${now.version ?? "0.1.2 or older"}. To start the new one, type the line that installed vindu once more` : "running"}`);
     say(`Last contact:  ${about?.lastContact ? time(about.lastContact) : "never"}`);
     say(`Last error:    ${about?.lastError ? `${time(about.lastError.at)}: ${about.lastError.text}` : "none"}`);
     if (about?.removed) say(explain({ status: 401 }));
@@ -411,7 +412,7 @@ function listItems(state: State) {
 }
 
 function removeItem(state: State, name: string) {
-  if (!removeHere(state, name)) throw new Error(`No item with the name ${plain(name)} is approved on this machine. To see them: vindu items`);
+  if (!removeHere(state, accountOf(state.config()), { name })) throw new Error(`No item with the name ${plain(name)} is approved on this machine. To see them: vindu items`);
   say(`${name} is stopped and its copy is deleted. What it sent stays on the board.`);
 }
 
@@ -520,6 +521,12 @@ function removeApps() {
 type ServiceAction = "on" | "off" | "status" | "remove";
 
 function service(action: ServiceAction): string {
+  // All copies share one service and one helper beside it, so "off" from any of them would end those of the installed one.
+  const other = action === "off" ? (otherInstalled() ?? otherCopy()) : undefined;
+  if (other) {
+    say(`Another copy of vindu is in use on this machine and was left alone: ${other}`);
+    action = "status";
+  }
   if (process.platform !== "darwin") return systemd(action);
   const is = loginItem(action);
   // The app for the personal sources asks for its own login item. When macOS refuses that one, the runner works all the same.
@@ -582,13 +589,9 @@ function loginItem(action: ServiceAction): string {
 
   if (action === "status") return now();
   const register = action === "on";
-  // For macOS every copy of the app is the same one, and "off" from any of them ends the one that runs.
-  const other = register ? undefined : (otherInstalled() ?? otherCopy());
-  if (other && action === "remove") throw new OtherCopy(`Another copy of vindu is in use on this Mac: ${other}\nIt uses the same settings, tokens and keys, so nothing was changed.`);
-  if (other) {
-    say(`Another copy of vindu is in use on this Mac and was left alone: ${other}`);
-    return now();
-  }
+  // For macOS every copy of the app is the same one, and "remove" from any of them ends the one that runs.
+  const other = action === "remove" ? (otherInstalled() ?? otherCopy()) : undefined;
+  if (other) throw new OtherCopy(`Another copy of vindu is in use on this Mac: ${other}\nIt uses the same settings, tokens and keys, so nothing was changed.`);
   // Off and not there are the same. Asking macOS to unregister something it does not know is an error.
   const isGone = () => !register && !["enabled", "requires approval"].includes(now());
   if (isGone()) return endProgram(), now();

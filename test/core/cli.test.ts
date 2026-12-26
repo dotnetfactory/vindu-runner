@@ -42,7 +42,7 @@ function setup() {
   const state = new State(join(home, ".vindu"));
   /** What "vindu pair" leaves behind, without its 2 seconds. */
   const paired = () => {
-    state.writeTokens({ device: FAKE.deviceId, main: FAKE.main, deep: FAKE.deep });
+    state.writeTokens({ device: FAKE.deviceId, server: address, main: FAKE.main, deep: FAKE.deep });
     const first = { on: true, onSeq: 1, content: false };
     state.writeConfig({ server: address, device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email, accountId: FAKE.accountId }, sources: { machine: first, ai_tools: first } });
   };
@@ -73,7 +73,7 @@ describe("pair", () => {
     const polls = server.to("/pair/status");
     expect(polls.map((p) => p.body)).toEqual([{ secret: FAKE.secret }, { secret: FAKE.secret }]);
     expect(polls[1].at - polls[0].at).toBeGreaterThanOrEqual(1);
-    expect(state.tokens()).toEqual({ device: FAKE.deviceId, main: FAKE.main, deep: FAKE.deep });
+    expect(state.tokens()).toEqual({ device: FAKE.deviceId, server: state.config().server, main: FAKE.main, deep: FAKE.deep });
     const { machine, ai_tools } = state.config().sources;
     expect(machine).toEqual({ on: true, onSeq: expect.any(Number), content: false });
     expect(ai_tools).toEqual(machine);
@@ -133,6 +133,22 @@ describe("pair", () => {
     expect(state.config().sources).toEqual(others);
     expect(out).toContain("Turned on: machine.");
     expect(out).toContain("  vindu source on ai_tools\n");
+  });
+
+  test("a machine that 0.1.0 or 0.1.1 connected stays connected after the update, with the same files", async () => {
+    const { vindu, service, paired, state, server, home } = setup();
+    paired();
+    // As those versions wrote it: it does not name its server
+    const file = join(home, ".vindu/tokens.json");
+    writeFileSync(file, JSON.stringify({ device: FAKE.deviceId, main: FAKE.main, deep: FAKE.deep }, null, 2));
+    const before = ["tokens.json", "config.json"].map((name) => readFileSync(join(home, ".vindu", name), "utf8"));
+    expect((await vindu(["status"])).out).toContain(`Machine:       ${FAKE.name}, on the board of ${FAKE.email}`);
+    service();
+    await until("a push", () => server.to("/push").length > 0);
+    expect(server.requests.every((r) => r.token === FAKE.main)).toBe(true);
+    expect(server.to("/pair")).toEqual([]);
+    expect(["tokens.json", "config.json"].map((name) => readFileSync(join(home, ".vindu", name), "utf8"))).toEqual(before);
+    expect(state.tokensOf(state.config())?.main).toBe(FAKE.main);
   });
 
   test("another account: every source goes off, with its options and its text, and the way back is on the screen", async () => {
@@ -366,15 +382,19 @@ describe("status", () => {
     await vindu(["content", "on", "calendar"]);
     await vindu(["secret", "set", "STRIPE_KEY"], "made-up-secret");
     expect((await vindu(["status"])).out).toMatch(/Runner: +not running/);
+    // An update that did not end the old program
+    state.writeRun({ pid: process.pid, device: FAKE.deviceId, sources: {} });
+    expect((await vindu(["status"])).out).toMatch(/Runner: +running, but still version 0\.1\.2 or older\./);
     state.writeRun({
       pid: process.pid,
+      version: RUNNER_VERSION,
       device: FAKE.deviceId,
       lastContact: 1_798_000_000,
       lastError: { at: 1_798_000_100, text: "vindu could not be reached. The runner keeps trying." },
       sources: { ai_tools: { state: "unavailable", reason: "No session logs found." }, machine: { blockedSeq: 1 } },
     });
     const { out } = await vindu(["status"]);
-    for (const line of [/studio/, /Runner: +running/, /Last contact: +.*2026/, /Last error: +.*could not be reached/, /machine +off +.*deleted.*vindu source on machine .*clock/, /ai_tools +unavailable +No session logs/, /calendar +on, with text/, /git +off +vindu source on git --folder <path>/])
+    for (const line of [/studio/, /Runner: +running\n/, /Last contact: +.*2026/, /Last error: +.*could not be reached/, /machine +off +.*deleted.*vindu source on machine .*clock/, /ai_tools +unavailable +No session logs/, /calendar +on, with text/, /git +off +vindu source on git --folder <path>/])
       expect(out).toMatch(line);
     for (const secret of ["vdd_", "made-up-secret"]) expect(out).not.toContain(secret);
   });
@@ -486,7 +506,7 @@ describe("preview", () => {
   });
 
   test("never prints a stored key or token, and warns when a push would hold one", async () => {
-    const { vindu, paired } = setup();
+    const { vindu, paired, state } = setup();
     paired();
     await vindu(["secret", "set", "STRIPE_KEY"], "made-up\n\"key\"");
     await vindu(["secret", "set", "OTHER"], "elsewhere");
@@ -494,7 +514,20 @@ describe("preview", () => {
     expect(code).toBe(0);
     for (const secret of ["made-up", "elsewhere", "vdd_", "vdp_"]) expect(out).not.toContain(secret);
     expect(out).toContain("Careful: a push would hold the value of STRIPE_KEY, tokens.main.");
-    expect(pushes(out)[0].snapshots[0].doc).toEqual({ text: "Bearer [STRIPE_KEY]", "[STRIPE_KEY]": ["[tokens.main]"] });
+    expect(pushes(out)[0].snapshots[0].doc).toEqual({ text: "Bearer [STRIPE_KEY]", "[STRIPE_KEY]": ["[tokens.main]", state.config().server] }); // the address is no secret
+  });
+
+  test("a closed window ends it and the script that it runs", async () => {
+    const { home, state } = setup();
+    writeFileSync(join(home, "slow.sh"), `#!/bin/sh\necho $$ > "${home}/pid"\nexec sleep 25\n`, { mode: 0o755 });
+    state.writeConfig({ server: "http://127.0.0.1:1", sources: { script: { on: true, onSeq: 1, content: false, options: { scripts: [{ name: "slow", path: join(home, "slow.sh"), everyMin: 5 }] } } } });
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../src/cli.ts"), "preview", "script"], { env: env(home), stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    const pid = join(home, "pid");
+    await until("the script runs", () => existsSync(pid) && readFileSync(pid, "utf8").endsWith("\n"));
+    child.kill("SIGHUP");
+    expect(await child.exited).toBe(130);
+    await Bun.sleep(100);
+    expect(() => process.kill(Number(readFileSync(pid, "utf8")), 0)).toThrow();
   });
 
   test("never prints the private key in a stored file, a key that starts with another one, or a key that is a number", async () => {
@@ -725,6 +758,27 @@ describe("uninstall", () => {
     systemd("remove", home, run); // never installed as a service: nothing to do
     expect(calls).toEqual([]);
     expect(() => systemd("on", home, () => ({ ok: false, text: "Failed to connect to bus" }))).toThrow("Failed to connect to bus");
+  });
+
+  test("on Linux `vindu service off` in a second copy leaves the service of the installed one on", () => {
+    const home = newHome();
+    for (const folder of ["fakes", ".local/bin"]) mkdirSync(join(home, folder), { recursive: true });
+    writeFileSync(join(home, "fakes/systemctl"), `#!/bin/sh\necho "$*" >> "${home}/calls"\n[ "$2" != is-active ] || echo active\n`, { mode: 0o755 });
+    const command = join(home, ".local/bin/vindu");
+    const code = `Object.defineProperty(process, "platform", { value: "linux" });
+      const { main } = await import(${JSON.stringify(join(import.meta.dir, "../../src/cli.ts"))});
+      process.exit(await main(["service", "off"]));`;
+    const off = () => Bun.spawnSync([process.execPath, "-e", code], { env: { HOME: home, PATH: `${home}/fakes:${process.env.PATH}` } });
+    const calls = () => readFileSync(join(home, "calls"), "utf8").trim().split("\n");
+
+    writeFileSync(command, "the installed program");
+    expect(off().stdout.toString()).toBe(`Another copy of vindu is in use on this machine and was left alone: ${command}\nactive\n`);
+    expect(calls()).toEqual(["--user is-active vindu.service"]);
+
+    rmSync(command);
+    symlinkSync(process.execPath, command); // now it is the one that runs
+    expect(off().exitCode).toBe(0);
+    expect(calls().slice(1)).toEqual(["--user disable --now vindu.service", "--user is-active vindu.service"]);
   });
 });
 

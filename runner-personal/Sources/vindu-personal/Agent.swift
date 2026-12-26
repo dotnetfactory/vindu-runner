@@ -7,7 +7,7 @@ import Foundation
 private struct Settings: Decodable, Equatable {
   struct Device: Decodable, Equatable { let id: String }
   struct Source: Decodable, Equatable { let on: Bool, onSeq: Int, content: Bool }
-  struct Tokens: Decodable { let device: String, deep: String? }
+  struct Tokens: Decodable { let device: String, server: String?, deep: String? } // 0.1.0 and 0.1.1 wrote no server
   let server: String
   let device: Device
   let sources: [String: Source]
@@ -17,7 +17,7 @@ private struct Settings: Decodable, Equatable {
   init(in folder: URL, for board: String) throws {
     self = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: folder.appending(path: "config.json")))
     let tokens = try JSONDecoder().decode(Tokens.self, from: Data(contentsOf: folder.appending(path: "tokens.json")))
-    guard let deep = tokens.deep, tokens.device == device.id, server == board else { throw Problem.failed }
+    guard let deep = tokens.deep, tokens.device == device.id, (tokens.server ?? server) == server, server == board else { throw Problem.failed }
     token = deep
   }
 }

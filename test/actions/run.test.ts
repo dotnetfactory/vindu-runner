@@ -4,13 +4,12 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { FAKE, FakeServer } from "../../scripts/fake-server";
-import { removeHere, storeApproved } from "../../src/items";
 import type { Command } from "../../src/protocol";
 import { run } from "../../src/run";
 import type { Limits, Output } from "../../src/sources/program";
-import { State } from "../../src/state";
+import { accountOf, State } from "../../src/state";
 import { FakeClock, newHome, settle } from "../core/helpers";
-import { action, collector, FakeSandbox, item } from "../items/helpers";
+import { action, collector, FakeSandbox, item, remove, store } from "../items/helpers";
 
 setDefaultTimeout(60_000);
 
@@ -26,7 +25,7 @@ async function machine(approved = backup) {
   const state = new State(join(newHome(), ".vindu"));
   state.writeTokens({ device: FAKE.deviceId, main: FAKE.main });
   state.writeConfig({ ...state.config(), device: { id: FAKE.deviceId, name: FAKE.name, email: FAKE.email }, sources: {} });
-  storeApproved(state, approved, 1);
+  store(state, approved, 1);
   const programs: { command: string[]; limits: Limits; end: (output?: Partial<Output>) => Promise<void> }[] = [];
   let count = 0;
   let stop = new AbortController();
@@ -209,7 +208,7 @@ describe("only what was approved here", () => {
   });
 
   test("not one that was changed or removed while the board was asked", async () => {
-    for (const change of [(m: Awaited<ReturnType<typeof machine>>) => writeFileSync(join(m.state.dir, "items/item-1.txt"), "changed"), (m: Awaited<ReturnType<typeof machine>>) => removeHere(m.state, "backup-now")]) {
+    for (const change of [(m: Awaited<ReturnType<typeof machine>>) => writeFileSync(join(m.state.dir, "items/item-1.txt"), "changed"), (m: Awaited<ReturnType<typeof machine>>) => remove(m.state, "backup-now")]) {
       const m = await machine();
       m.started = async () => void change(m);
       await m.send();
@@ -231,12 +230,20 @@ describe("only what was approved here", () => {
 
   test("not one that was removed here, and not a collector", async () => {
     const m = await machine();
-    removeHere(m.state, "backup-now");
+    remove(m.state, "backup-now");
     await m.send();
     expect([m.programs, m.results()]).toEqual([[], refused("changed")]);
     const c = await machine(item("item-1", collector) as typeof backup);
     await c.send();
     expect([c.programs, c.results()]).toEqual([[], refused("changed")]);
+  });
+
+  test("not one that was approved for another account", async () => {
+    const m = await machine();
+    const [record] = m.state.itemRecords(accountOf(m.state.config()));
+    m.state.writeItem({ ...record, account: "other@example.com (account-2) at https://www.vindu.day" }, Buffer.from(backup.payload));
+    await m.send();
+    expect([m.programs, m.results()]).toEqual([[], refused("changed")]);
   });
 
   test("nothing of the command but its ids is used", async () => {

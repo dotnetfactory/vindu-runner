@@ -1,6 +1,6 @@
 // Open pull requests, open issues, both by day, and the newest workflow runs, through the sign-in of GitHub's own program "gh".
 import { parseArgs } from "node:util";
-import type { Definition } from "../protocol";
+import type { Definition, FIELD_VALUES } from "../protocol";
 import { dayOf } from "./ai-tools";
 import { runProgram } from "./program";
 import { SourceProblem, shorten, type Source } from "./source";
@@ -31,7 +31,7 @@ type Counts = Record<keyof typeof BY_DAY, number>;
 type Memory = { whose: string; counted: Record<string, Counts> };
 
 type Options = { gh: string };
-type RunItem = { name: string; workflow: string; state: "running" | "passed" | "failed" | "other"; started_at: number };
+type RunItem = { name: string; workflow: string; state: (typeof FIELD_VALUES)["github.runs items[].state"][number]; started_at: number };
 
 const unexpected = () => new SourceProblem("error", "GitHub gave an answer that the runner does not understand. The next try is in 15 minutes.");
 const tooMany = () => new SourceProblem("error", "GitHub got too many calls from this account. The next try is in 15 minutes.");

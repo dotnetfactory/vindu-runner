@@ -5,7 +5,7 @@
 // Times are whole Unix seconds. Every route is under /api/v1.
 
 /** Same as "version" in package.json. The board does not use it for the update notice, see PUBLISHED_RUNNER in the web app. */
-export const RUNNER_VERSION = "0.1.1";
+export const RUNNER_VERSION = "0.1.2";
 
 // --- Limits ---
 
@@ -116,6 +116,12 @@ export type Definition = {
 };
 export type Point = { key: string; ts: number; value: number };
 export type Snapshot = { key: string; ts: number; doc: Record<string, unknown> };
+
+/** All values of the text fields of our sources that have fixed ones, by key and path. The source sends no others, and the AI that builds a widget is told them. */
+export const FIELD_VALUES = {
+  "machine.services items[].state": ["failed", "running", "idle"],
+  "github.runs items[].state": ["running", "passed", "failed", "other"],
+} as const;
 
 /** `sources`: machines only. The `onSeq` of each source in this push, so the server knows data from before a deletion. */
 export type PushRequest = { definitions?: Definition[]; points?: Point[]; snapshots?: Snapshot[]; sources?: Record<string, number> };

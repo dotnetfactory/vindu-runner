@@ -301,7 +301,10 @@ test("the real install.sh installs the release on this Mac, in a temporary home 
   const [home, apps] = [temp(), temp()];
   const server = new FakeServer();
   const listener = server.listen();
-  const { code, out } = await run(["sh", join(good, "install.sh"), "--from", folder, "--apps", apps, "--server", listener.url.origin], home, cleanEnv(home));
+  // Without this stand-in after-install.sh starts the real vindu of this Mac anew, and that one may not come back.
+  const bin = temp();
+  script(join(bin, "launchctl"), "exit 113");
+  const { code, out } = await run(["sh", join(good, "install.sh"), "--from", folder, "--apps", apps, "--server", listener.url.origin], home, cleanEnv(home, bin));
   await listener.stop(true);
   expect([code, out]).toEqual([0, expect.stringContaining(`vindu ${RUNNER_VERSION} is installed.`)]);
   expect(out).toContain("Connected as studio");

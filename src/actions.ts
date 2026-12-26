@@ -12,10 +12,10 @@ import type { State } from "./state";
 /** Of the output of one run, so much of its end goes to the local log. */
 const LOG_BYTES = 16 * 1024;
 
-type Parts = { state: State; client: Client; token: string; clock: Clock; random: () => number; program: RunProgram; log: (text: string) => void; signal: AbortSignal };
+type Parts = { state: State; account: string; client: Client; token: string; clock: Clock; random: () => number; program: RunProgram; log: (text: string) => void; signal: AbortSignal };
 
 /** `isReady`: the check of the sandbox has passed, so items may run here. */
-export async function runAction({ id: commandId, itemId, sha256 }: Pick<Command, "id" | "itemId" | "sha256">, isReady: boolean, { state, client, token, clock, random, program, log, signal }: Parts): Promise<void> {
+export async function runAction({ id: commandId, itemId, sha256 }: Pick<Command, "id" | "itemId" | "sha256">, isReady: boolean, { state, account, client, token, clock, random, program, log, signal }: Parts): Promise<void> {
   const post = (body: Omit<ResultRequest, "commandId">, limitSec?: number) => client.call("POST", "/runner/result", { token, body: { commandId, ...body } satisfies ResultRequest, signal, limitSec });
 
   /** Until the server has it, or does not want it. */
@@ -29,7 +29,7 @@ export async function runAction({ id: commandId, itemId, sha256 }: Pick<Command,
   }
 
   // The hash is worked out again here, and what runs is the text that it was worked out from.
-  const find = () => readItems(state).find((item) => item.id === itemId && item.sha256 === sha256);
+  const find = () => readItems(state, account).find((item) => item.id === itemId && item.sha256 === sha256);
   const textOf = (item: ReturnType<typeof find>) => (isReady && item?.kind === "action" && item.state === "approved" ? approvedText(state, item) : undefined);
   const item = find();
   const text = textOf(item);

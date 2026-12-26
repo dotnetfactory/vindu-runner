@@ -501,8 +501,35 @@ describe("macOS", () => {
     update.put(join(update.apps, "VinduRunner.app/Contents/Resources/after-install.sh"), 'echo "old after-install" >> "$LOG"\n');
     const failed = await update.install();
     expect(failed.code).toBe(1);
-    expect(failed.out).toContain("the old one is back and runs");
+    expect(failed.out).toContain("the old one is back. To see if it runs");
     expect(update.log(), "the old app is there and set up again").toEqual(["old after-install"]);
+  });
+
+  // Until the new version runs, the old one is only in a folder that every end of the installer deletes
+  test("Ctrl-C while the new version is set up does not lose the old one", async () => {
+    const mac = setup("Darwin", "arm64");
+    mac.put(join(mac.root, "after"), "kill -INT $PPID; kill -TERM $PPID; exit 3\n");
+    mac.put(join(mac.apps, "VinduRunner.app/Contents/Resources/after-install.sh"), 'echo "old after-install" >> "$LOG"\n');
+    expect(await mac.install()).toEqual({ code: 1, out: expect.stringContaining("the old one is back") });
+    expect(mac.log()).toEqual(["old after-install"]);
+
+    const linux = setup();
+    linux.put(linux.program, "#!/bin/sh\n# the old one\n");
+    linux.put(join(linux.root, "bin/systemctl"), `#!/bin/sh\n[ "$2" != show ] || { echo 7; exit; }\n[ "$2" != restart ] || ! grep -q 9.9.9 "${linux.program}" || { kill -INT $PPID; kill -TERM $PPID; exit 1; }\n`);
+    expect(await linux.install()).toEqual({ code: 1, out: expect.stringContaining("the old one is back and runs") });
+    expect(readFileSync(linux.program, "utf8")).toContain("the old one");
+  });
+
+  test("when macOS cannot start the program yet, the new app stays, nothing is paired, and it says how to go on", async () => {
+    const { install, log, apps, put, root } = setup("Darwin", "arm64");
+    put(join(apps, "VinduRunner.app/old-file"), "old");
+    put(join(root, "after"), `${readFileSync(join(root, "after"), "utf8")}echo "Restart this Mac" >&2; exit 78\n`);
+    const { code, out } = await install();
+    expect(code).toBe(1);
+    expect(out).toMatch(/Restart this Mac[^]*vindu 9\.9\.9 is installed, but it does not run yet[^]*\.local\/bin\/vindu pair/);
+    expect(out).not.toContain("is installed.\n");
+    expect(log()).toEqual([`after-install ${apps}/VinduRunner.app/Contents/Resources/after-install.sh`, "vindu --version"]);
+    expect(readdirSync(join(apps, "VinduRunner.app"))).toEqual(["Contents"]);
   });
 
   test("with sudo it changes nothing, because the files would belong to root", async () => {

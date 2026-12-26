@@ -86,6 +86,7 @@ If this system has systemd, sign in directly as the user who will run vindu, not
     chmod 755 "$bin.new"
     "$bin.new" --version >/dev/null 2>&1 || stop "This program does not run on this system. Nothing was changed."
     [ -z "$old" ] || cp -p "$bin" "$tmp/old"
+    trap '' HUP INT TERM # until the new version runs: the end of this script deletes the old one
     mv -f "$bin.new" "$bin"
 
     # systemd says yes before the program has begun, and starts one that ends again after 2 seconds, as a new process.
@@ -124,6 +125,7 @@ To type vindu without its folder, add this line to the settings file of your she
     mkdir "$tmp/new"
     ditto -x -k "$tmp/$file" "$tmp/new" || stop "The app could not be unpacked. Nothing was changed."
     [ -f "$tmp/new/VinduRunner.app/Contents/Resources/after-install.sh" ] || stop "This download is not complete: after-install.sh is missing in the app. Nothing was changed."
+    trap '' HUP INT TERM # until the new version runs: the end of this script deletes the old one
     if [ -e "$app" ]; then
       mv "$app" "$tmp/old" || stop "The old app belongs to another account, so only an administrator can remove it. Type this, then try again:
 
@@ -135,12 +137,16 @@ To type vindu without its folder, add this line to the settings file of your she
     }
     after=Contents/Resources/after-install.sh
     sh "$app/$after" || {
+      [ $? != 78 ] || stop "
+vindu $("$bin" --version) is installed, but it does not run yet. Do what is written above.
+If this Mac is not connected to a board yet, connect it after that: ~/.local/bin/vindu pair${server:+ --server $server}"
       [ -e "$tmp/old" ] || stop "The app is in $apps, but it could not be set up. Try again."
       rm -rf "$app" && mv "$tmp/old" "$app" && sh "$app/$after" || stop "The new version could not be set up, and the old one could not be started again. Try again."
-      stop "The new version could not be set up, so the old one is back and runs."
+      stop "The new version could not be set up, so the old one is back. To see if it runs, type: ~/.local/bin/vindu status"
     }
   fi
   exec 9<&-
+  trap 'exit 1' HUP INT TERM
   trap 'rm -rf "$tmp"' EXIT # the other file can be one of another installer by now
   echo "
 vindu $("$bin" --version) is installed."

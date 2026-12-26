@@ -30,7 +30,7 @@ const sources: Source[] = [
     // It makes the mistake that no source may make.
     async collect({ now, secrets: { STRIPE_KEY } }) {
       if (!STRIPE_KEY) throw new SourceProblem("permission_needed", "Type: vindu secret set STRIPE_KEY");
-      return { snapshots: [{ key: "stripe.leak", ts: now, doc: { text: `Bearer ${STRIPE_KEY}`, [STRIPE_KEY]: [new State().tokens()?.main] } }] };
+      return { snapshots: [{ key: "stripe.leak", ts: now, doc: { text: `Bearer ${STRIPE_KEY}`, [STRIPE_KEY]: [new State().tokens()?.main, new State().config().server] } }] };
     },
   },
   { ...base, name: "calendar", onByDefault: false, usage: "vindu source on calendar", hasContent: true, collect: async ({ now, content, log }) => (log("a line for the local log"), { definitions: [{ key: "calendar.count", type: "series", label: "a\x1b[2J\x9b2J" }], points: [{ key: "calendar.count", ts: now, value: content ? 2 : 1 }] }) },

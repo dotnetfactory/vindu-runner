@@ -1,8 +1,10 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { ItemKind, Manifest } from "../../src/protocol";
+import { removeHere, storeApproved } from "../../src/items";
+import type { Item, ItemKind, Manifest } from "../../src/protocol";
 import type { Job, Sandbox } from "../../src/sandbox";
 import type { Output } from "../../src/sources/program";
+import { accountOf, type State } from "../../src/state";
 
 const hashOf = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
@@ -19,6 +21,10 @@ export function item(id: string, manifest: { kind: string; name: string; [field:
   const payload = text(manifest, code);
   return { id, kind: manifest.kind as ItemKind, name: manifest.name, payload, sha256: hashOf(payload), state: "waiting" as "waiting" | "approved", ...more };
 }
+
+/** What a yes stores, and what `vindu remove` does, for the account that the machine is connected to now. */
+export const store = (state: State, item: Item, seconds: number) => storeApproved(state, accountOf(state.config())!, item, seconds);
+export const remove = (state: State, name: string) => removeHere(state, accountOf(state.config()), { name });
 
 export const booksFolder = (home: string) => mkdirSync(join(home, "notes/books"), { recursive: true });
 

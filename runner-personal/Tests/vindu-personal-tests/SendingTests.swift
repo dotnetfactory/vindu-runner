@@ -196,9 +196,20 @@ import Testing
   @Test func aTokenOfAnotherPairingIsNotSent() async throws {
     let home = try Home(["mail"])
     home.turnOn("mail")
-    try home.write("tokens.json", ["device": "device-2", "deep": "vdd_other"])
-    #expect(await home.run() == false)
-    #expect(home.requests.isEmpty)
+    for tokens in [["device": "device-2", "deep": "vdd_other"], ["device": "device-1", "server": "https://other.example.com", "deep": "vdd_other"]] {
+      try home.write("tokens.json", tokens)
+      #expect(await home.run() == false)
+      #expect(home.requests.isEmpty)
+    }
+  }
+
+  /// The runner names it since after 0.1.1. The other tests have tokens without it, as an update finds them.
+  @Test func aTokenThatNamesThisServerIsSent() async throws {
+    let home = try Home(["mail"])
+    home.turnOn("mail")
+    try home.write("tokens.json", ["device": "device-1", "server": "https://www.vindu.day", "deep": "vdd_deep"])
+    #expect(await home.run())
+    #expect(!home.requests.isEmpty)
   }
 
   @Test(arguments: ["paired again", "removed", "off", "off and on", "content off"])

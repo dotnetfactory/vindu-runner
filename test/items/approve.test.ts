@@ -2,10 +2,10 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FAKE, FakeServer } from "../../scripts/fake-server";
-import { approvedText, readItems, storeApproved } from "../../src/items";
-import { State } from "../../src/state";
+import { approvedText, readItems } from "../../src/items";
+import { accountOf, State } from "../../src/state";
 import { modes, newHome } from "../core/helpers";
-import { action, booksFolder, collector, item } from "./helpers";
+import { action, booksFolder, collector, item, store } from "./helpers";
 
 setDefaultTimeout(60_000);
 
@@ -265,7 +265,7 @@ describe("approve", () => {
     const m = setup(item("item-1", collector));
     m.state.writeConfig({ ...m.state.config(), sources: { machine: { on: true, onSeq: 1, content: false } } });
     expect((await m.vindu(["preview"])).out).not.toContain("Not shown here");
-    storeApproved(m.state, m.server.items[0], 1);
+    store(m.state, m.server.items[0], 1);
     expect((await m.vindu(["preview"])).out).toContain("Not shown here: the collectors");
   });
 
@@ -303,7 +303,7 @@ describe("pairing again", () => {
     const m = setup();
     const two = item("item-2", { ...collector, name: "books-sold", output: [{ key: "books_sold.x", type: "series" }] });
     const three = item("item-3", { ...collector, name: "old-list", output: [{ key: "old_list.x", type: "series" }] });
-    for (const one of [item("item-1", collector), two, three, item("item-4", action)]) storeApproved(m.state, one, 5);
+    for (const one of [item("item-1", collector), two, three, item("item-4", action)]) store(m.state, one, 5);
     writeFileSync(m.copy("item-2"), "x"); // does not run
     m.state.writeRun({ device: FAKE.deviceId, sandbox: {}, sources: { old_list: { blockedSeq: 5 } } }); // nor this one
     m.server.pairing = [{ status: "confirmed", deviceId: "device-2", name: "other", email: FAKE.email, accountId: FAKE.accountId, tokens: { main: FAKE.main, deep: FAKE.deep } }];
@@ -321,7 +321,7 @@ describe("pairing again", () => {
 
   test("with another account: no yes is left, no copy, and the new board hears of none", async () => {
     const m = setup();
-    for (const [i, one] of [collector, { ...collector, name: "old-list", output: [{ key: "old_list.x", type: "series" }] }, action].entries()) storeApproved(m.state, item(`item-${i}`, one), 5);
+    for (const [i, one] of [collector, { ...collector, name: "old-list", output: [{ key: "old_list.x", type: "series" }] }, action].entries()) store(m.state, item(`item-${i}`, one), 5);
     await m.vindu(["remove", "old-list"]); // the board does not know it yet
     m.server.pairing = [{ status: "confirmed", deviceId: "device-2", name: "other", email: "other@example.com", accountId: "account-2", tokens: { main: FAKE.main, deep: FAKE.deep } }];
     const { code, out } = await m.vindu(["pair", "--server", m.listener.url.origin]);
@@ -338,6 +338,78 @@ describe("pairing again", () => {
     const { code, out } = await m.approve(["yes\r"]);
     expect([code, m.stored()]).toEqual([1, []]);
     expect(out).toContain("was connected again in the meantime");
+  });
+
+  /** The machine belongs to another account from now on, which has approved an item of the same name. */
+  function connectAgain({ state }: ReturnType<typeof setup>) {
+    const config = { ...state.config(), device: { id: "device-2", name: "other", email: "other@example.com", accountId: "account-2" } };
+    state.writeConfig(config);
+    const { id, kind, name, sha256, payload } = item("item-9", { ...collector, version: 9 });
+    state.writeItem({ id, kind, name, sha256, approvedAt: 5, account: accountOf(config)!, state: "approved" }, Buffer.from(payload));
+  }
+
+  test("while a question is open: a no for the board before leaves the item of the new one", async () => {
+    const m = setup(item("item-1", collector));
+    await m.approve(["yes\r"]);
+    writeFileSync(m.copy("item-1"), "x"); // so it is asked about again
+    m.server.onRequest = ({ method }) => method === "POST" && connectAgain(m);
+    expect((await m.approve(["no\r"])).asked).toBe(1);
+    expect([m.stored(), existsSync(m.copy("item-9"))]).toEqual([["item-9 approved"], true]);
+  });
+
+  test("while a question is open: a yes counts for no other server, also when that one gave the machine the same id", async () => {
+    const m = setup(item("item-1", collector));
+    m.server.onRequest = ({ method }) => method === "POST" && m.state.writeConfig({ ...m.state.config(), server: "https://other.example.com" });
+    const { code, out } = await m.approve(["yes\r"]);
+    expect([code, existsSync(m.copy("item-1"))]).toEqual([1, false]);
+    expect(out).toContain("was connected again in the meantime");
+  });
+
+  // Two windows of the same account
+  test("while a question is open: a no takes back that item, also when another window said yes to it, and no other of its name", async () => {
+    const [one, two] = [item("item-1", collector), item("item-2", { ...collector, version: 2 })];
+    for (const [approved, left] of [[one, ["item-1 removed"]], [two, ["item-2 approved"]]] as const) {
+      const m = setup(one);
+      if (approved === two) {
+        await m.approve(["yes\r"]);
+        writeFileSync(m.copy("item-1"), "x"); // so it is asked about again
+      }
+      m.server.onRequest = ({ method }) => method === "POST" && store(m.state, approved, 9);
+      expect((await m.approve(["no\r"])).asked).toBe(1);
+      expect(m.stored()).toEqual([...left]);
+    }
+  });
+
+  // What a program leaves that ended between storing the yes and its second look at the settings
+  test("a yes for the board before, stored after the settings of the new one, counts for nothing", async () => {
+    const one = item("item-1", collector);
+    const m = setup(one, item("item-9", { ...collector, version: 9 }));
+    await m.approve(["yes\r"], ["reading-list"]);
+    m.state.forgetItem("item-9");
+    const left = readFileSync(join(m.home, ".vindu/items/item-1.json"));
+    connectAgain(m);
+    writeFileSync(join(m.home, ".vindu/items/item-1.json"), left);
+    expect(m.stored()).toEqual(["item-9 approved"]);
+    expect((await m.vindu(["items"])).out.match(/reading-list/g)).toHaveLength(1);
+    expect((await m.vindu(["status"])).out).toMatch(/^Approved: +reading-list\. /m);
+    await m.vindu(["remove", "reading-list"]);
+    expect([m.stored(), (await m.vindu(["remove", "reading-list"])).code]).toEqual([["item-9 removed"], 1]);
+    expect(readFileSync(join(m.home, ".vindu/items/item-1.json"))).toEqual(left);
+  });
+
+  test("a yes that 0.1.0 or 0.1.1 stored names no account: it is asked again, and the new one counts", async () => {
+    const one = item("item-1", collector);
+    const m = setup(one);
+    await m.approve(["yes\r"]);
+    const file = join(m.home, ".vindu/items/item-1.json");
+    const { account, ...old } = JSON.parse(readFileSync(file, "utf8"));
+    expect(account).toBe(`${FAKE.email} (${FAKE.accountId}) at ${m.listener.url.origin}`);
+    writeFileSync(file, JSON.stringify(old));
+    expect(m.stored()).toEqual([]);
+    expect((await m.vindu(["items"])).out).toContain("No collector and no action is approved on this machine.");
+    const { asked, out } = await m.approve(["yes\r"]);
+    expect([asked, m.stored()]).toEqual([1, ["item-1 approved"]]);
+    expect(out).not.toContain("You approved this text before");
   });
 
   // The two commands at the same time: one is held right before it writes a file, and the other runs from its start to its end.
