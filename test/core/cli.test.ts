@@ -65,7 +65,7 @@ describe("pair", () => {
     server.pairing.unshift({ status: "pending" });
     const { code, out } = await pair();
     expect(code).toBe(0);
-    for (const text of ["K7QM-42XD", "https://www.vindu.day/link", FAKE.name, FAKE.email, "machine, ai_tools", "vindu source on git --folder <path>"]) expect(out).toContain(text);
+    for (const text of ["K7QM-42XD", "https://www.vindu.day/link", FAKE.name, FAKE.email, "machine, ai_tools", "  ~/.local/bin/vindu source on git --folder <path>\n"]) expect(out).toContain(text);
     expect(out).not.toContain("vdd_");
     expect(out).not.toContain("vdp_");
 
@@ -173,7 +173,7 @@ describe("pair", () => {
     const { out } = await again("device-3");
     expect(state.config().sources).toEqual(others);
     expect(out).toContain("Turned on: machine.");
-    expect(out).toContain("  vindu source on ai_tools\n");
+    expect(out).toContain("  ~/.local/bin/vindu source on ai_tools\n");
   });
 
   test("a machine that 0.1.0 or 0.1.1 connected stays connected after the update, with the same files", async () => {
@@ -211,9 +211,9 @@ describe("pair", () => {
     expect(out).toContain(`Before, this machine was connected to the board of ${FAKE.email} at http://127.0.0.1:`);
     expect(out).toContain("Turned off: machine, ai_tools, git, calendar.");
     expect(out).toContain("Turned on: nothing yet.");
-    expect(out).toContain("  vindu source on git --folder <path>\n      before: /made-up/code\n");
-    expect(out).toContain("  vindu source on calendar\n      before: with text. For that also: vindu content on calendar\n");
-    expect(out).toContain("  vindu source on machine\n");
+    expect(out).toContain("  ~/.local/bin/vindu source on git --folder <path>\n      before: /made-up/code\n");
+    expect(out).toContain("  ~/.local/bin/vindu source on calendar\n      before: with text. For that also: vindu content on calendar\n");
+    expect(out).toContain("  ~/.local/bin/vindu source on machine\n");
     expect(modes(home)).toContain("secrets.json 600"); // a key sends nothing by itself
 
     // The options that were typed for the other board do not come back by themselves
@@ -283,7 +283,7 @@ describe("pair", () => {
     state.writeRun({ device: FAKE.deviceId, sources: { ai_tools: { blockedSeq: 1 } } });
     const { out } = await pair();
     expect(out).toContain("Turned on: machine.");
-    expect(out).toContain("  vindu source on ai_tools\n");
+    expect(out).toContain("  ~/.local/bin/vindu source on ai_tools\n");
   });
 });
 
@@ -451,7 +451,7 @@ describe("status", () => {
       sources: { ai_tools: { state: "unavailable", reason: "No session logs found." }, machine: { blockedSeq: 1 } },
     });
     const { out } = await vindu(["status"]);
-    for (const line of [/studio/, /Runner: +running\n/, /Last contact: +.*2026/, /Last error: +.*could not be reached/, /machine +off +.*deleted.*vindu source on machine .*clock/, /ai_tools +unavailable +No session logs/, /calendar +on, with text/, /git +off +vindu source on git --folder <path>/])
+    for (const line of [/studio/, /Runner: +running\n/, /Last contact: +.*2026/, /Last error: +.*could not be reached/, /machine +off +.*deleted.*vindu source on machine .*clock/, /ai_tools +unavailable +No session logs/, /calendar +on, with text/, /git +off +~\/.local\/bin\/vindu source on git --folder <path>/])
       expect(out).toMatch(line);
     for (const secret of ["vdd_", "made-up-secret"]) expect(out).not.toContain(secret);
   });

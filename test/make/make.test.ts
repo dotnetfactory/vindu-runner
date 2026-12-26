@@ -319,7 +319,7 @@ describe("draft with a script", () => {
       },
     }]);
     expect(JSON.stringify(m.drafts())).not.toMatch(/a comment|vindu-scripts/);
-    expect([m.read(copyOf(script)), readdirSync(join(m.home, "vindu-scripts/orders")), m.pushes(), m.scripts()]).toEqual([script, [".vindu", copyOf(script)], [], undefined]);
+    expect([m.read(copyOf(script)), readdirSync(join(m.home, "vindu-scripts/orders")).sort(), m.pushes(), m.scripts()]).toEqual([script, [".vindu", copyOf(script)], [], undefined]);
     expect([statSync(join(m.home, "vindu-scripts/orders")).mode & 0o777, statSync(m.inFolder(copyOf(script))).mode & 0o777]).toEqual([0o700, 0o700]);
   });
 

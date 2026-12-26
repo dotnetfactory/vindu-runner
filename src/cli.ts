@@ -175,7 +175,7 @@ async function pair(state: State, sources: Source[], args: string[]) {
   say(`Turned on: ${[...sources.filter(isOn).map((s) => s.name), ...collectors].join(", ") || "nothing yet"}. Nothing else is sent until you type it here.`);
   for (const source of sources) {
     if (isOn(source)) continue;
-    say(`  ${source.usage}`);
+    say(`  ${typed(source.usage)}`);
     if (!wasOn.includes(source.name)) continue;
     const { options, content } = old.sources[source.name];
     for (const line of source.describe?.(options) ?? []) say(`      before: ${plain(line)}`);
@@ -183,6 +183,9 @@ async function pair(state: State, sources: Source[], args: string[]) {
   }
   for (const name of collectors) say(`You approved ${name} before, and that counts for this board too. To stop it: vindu remove ${name}`);
 }
+
+/** As it works in every terminal: the one of the installation does not know the short name yet. */
+const typed = (line: string) => line.replace(/^vindu /, "~/.local/bin/vindu ");
 
 /** What the first pairing turns on: the default sources, except one that was turned off before it. */
 function firstSources(config: Config, sources: Source[]) {
@@ -241,7 +244,7 @@ async function remove(state: State, sources: Source[], name: string) {
   if (answer.body?.code === "changed") throw new Error(`Nothing was deleted: ${name} was turned on again later than here, probably by another copy of this machine. To delete its data, open ${config.server}/dashboard/settings/machines and choose "Delete data" for ${name} under ${config.device.name}.`);
   if (!isOk(answer)) throw new Error(`The data on the board was not deleted. ${explain(answer).split(". ")[0]}. To try again: vindu source remove ${name}`);
   await realClock.sleep(AFTER_DELETE_MS);
-  say(`The data of ${name} is deleted. To send it again: ${source?.usage ?? `vindu source on ${name}`}`);
+  say(`The data of ${name} is deleted. To send it again: ${typed(source?.usage ?? `vindu source on ${name}`)}`);
 }
 
 /** The settings of a source, and the keys that nothing else needs */
@@ -414,7 +417,7 @@ function status(state: State, sources: Source[], sandbox: Sandbox) {
   const width = Math.max(...names.map((name) => name.length)) + 2;
   for (const { name, state: is, content } of report(config, now, sources, []).sources) {
     const source = sources.find((s) => s.name === name);
-    const usage = source?.usage ?? "";
+    const usage = typed(source?.usage ?? "");
     const about = now.sources[name];
     let why = "";
     if (!config.sources[name]?.on) why = usage;
