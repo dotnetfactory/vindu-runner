@@ -786,7 +786,7 @@ test("--version and help", async () => {
   const { vindu } = setup();
   expect(await vindu(["--version"])).toEqual({ code: 0, out: `${RUNNER_VERSION}\n` });
   const help = await vindu([]);
-  for (const command of ["pair", "preview", "status", "source on", "source off", "source remove", "content on", "secret set", "uninstall"]) expect(help.out).toContain(`vindu ${command}`);
+  for (const command of ["pair", "preview", "status", "source on", "source off", "source remove", "content on", "secret set", "guide", "keys", "draft", "finish", "uninstall"]) expect(help.out).toContain(`vindu ${command}`);
   expect(help.out).not.toContain("vindu run");
 });
 

@@ -2,7 +2,7 @@
 // In a test: new FakeServer(), then fetch() directly or listen(). As a program: bun scripts/fake-server.ts <port> [log file]
 // As a program it confirms each pairing by itself and writes one JSON line per request, to the log file or the screen.
 import { appendFileSync } from "node:fs";
-import { LIMITS, maySend, sourceOf, TOKEN_PREFIXES, type Command, type Item, type ItemDecisionRequest, type NextRequest, type PushRequest, type PushResponse, type ResultRequest, type Sender } from "../src/protocol";
+import { LIMITS, maySend, sourceOf, TOKEN_PREFIXES, type Command, type Item, type ItemDecisionRequest, type MakeDraftRequest, type MakeRequest, type MakeResponse, type NextRequest, type PushRequest, type PushResponse, type ResultRequest, type Sender } from "../src/protocol";
 import { realClock, type Clock } from "../src/schedule";
 
 export const FAKE = {
@@ -28,6 +28,8 @@ export class FakeServer {
   expiresInSec = 600;
   /** Those that wait or are approved. A test puts them in. */
   items: Item[] = [];
+  /** The code of the one chat that there is, and what its machine may know. A draft waits then: a test moves it to `added`. */
+  make?: { code: string } & MakeResponse;
   private commands: Command[] = [];
   /** The ids of the commands that may not start any more. */
   private started = new Set<string>();
@@ -87,6 +89,8 @@ export class FakeServer {
     if (sender === "deep") return error(403, "not_allowed");
     if (path === "/runner/next") return this.next(recorded.body);
     if (path === "/runner/result") return this.result(recorded.body);
+    if (path === "/runner/make") return this.look(recorded.body);
+    if (path === "/runner/make/draft") return this.draft(recorded.body, url.origin);
     if (path === "/runner/items") return Response.json(this.items);
     if (request.method === "POST" && path.startsWith("/runner/items/")) return this.decide(path.split("/")[3], recorded.body);
     if (request.method === "DELETE" && path.startsWith(`/sources/${FAKE.name}/`)) return this.remove(path.split("/")[3], Number(url.searchParams.get("onSeq")));
@@ -131,6 +135,18 @@ export class FakeServer {
     if (status === "started" && this.started.has(commandId)) return error(409, "expired");
     this.started.add(commandId);
     return new Response(null, { status: 204 });
+  }
+
+  private look({ code }: MakeRequest): Response {
+    if (this.make?.code !== code) return error(404, "not_found");
+    const { code: _, ...known } = this.make;
+    return Response.json(known);
+  }
+
+  private draft({ code }: MakeDraftRequest, origin: string): Response {
+    if (this.make?.code !== code) return error(404, "not_found");
+    this.make.waiting = true;
+    return Response.json({ url: `${origin}/dashboard/boards/board-1?ask=new&make=make-1` });
   }
 
   private decide(id: string, { sha256, state }: ItemDecisionRequest): Response {

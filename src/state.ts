@@ -223,5 +223,43 @@ function stateOf(name: string, config: Config, run: RunState, sources: Source[])
   return run.sources[name]?.state ?? "on";
 }
 
+/** As if it was typed: "vindu source on <name>" with these words after it. The caller stores the settings. */
+export function setOn({ name, usage, options }: Source, entry: SourceSettings, args: string[]) {
+  if (options) entry.options = options(args, entry.options);
+  else if (args.length) throw new Error(`${name} takes no options: ${usage}`);
+  entry.on = true;
+  entry.onSeq = Math.max(entry.onSeq + 1, Math.floor(Date.now() / 1000));
+}
+
 /** The source was deleted on the board, and nobody turned it on here since. */
 export const isBlocked = (name: string, config: Config, run: RunState) => (run.sources[name]?.blockedSeq ?? -1) >= (config.sources[name]?.onSeq ?? 0);
+
+/**
+ * No source may send a key, but a script of the owner can. The screen is no place for it, and the owner must know. `hide`
+ * puts the name of each stored key and token in its place, and `leaked` has the names it found.
+ */
+export function hideKeys(state: State) {
+  const stored = [
+    ...Object.entries(state.secrets()).flatMap(([name, secret]) => [[name, secret], [name, privateKey(secret)]]),
+    ...Object.entries(state.tokens() ?? {}).map(([name, token]) => [`tokens.${name}`, token]),
+  ]
+    .filter(([name, secret]) => secret && name !== "tokens.device" && name !== "tokens.server") // these are no secrets
+    .sort(([, a], [, b]) => b.length - a.length); // a key can start with another one
+  const leaked = new Set<string>();
+  const hide = (value: unknown): any => {
+    if (typeof value === "string") return stored.reduce((text, [name, secret]) => (text.includes(secret) ? (leaked.add(name), text.replaceAll(secret, () => `[${name}]`)) : text), value);
+    if (typeof value === "number") return hide(stored.find(([, secret]) => Number(secret) === value)?.[1]) ?? value;
+    if (Array.isArray(value)) return value.map(hide);
+    return value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [hide(key), hide(inner)])) : value;
+  };
+  return { hide, leaked };
+}
+
+/** The key inside a stored file of Google, without the line end that programs often drop. Empty for any other secret. */
+function privateKey(secret: string): string {
+  try {
+    return String(JSON.parse(secret)?.private_key ?? "").trim();
+  } catch {
+    return "";
+  }
+}

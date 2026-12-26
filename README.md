@@ -43,7 +43,7 @@ Two sources are on after you connect the machine, and `git` too if you gave the 
 
 [`docs/permissions.md`](docs/permissions.md) says which permission GitHub, Stripe and Google Analytics need, why, and how to make the key.
 
-A program for `script` prints its numbers as JSON. [This one](https://www.vindu.day/help/push#script) is made to be copied.
+A program for `script` prints its numbers as JSON. [This one](https://www.vindu.day/help/push#script) is made to be copied, and [your own AI can write one](#build-a-widget-with-your-own-ai).
 
 Nothing you turned on for one account goes to another. When you connect the machine again with the same account, everything stays as it was. With another account, or an account whose address has changed, the runner first turns off every source, forgets what it has not sent, and lists what was on and what to type for each. An account that was deleted and made again with the same address is another account. So is any account the first time you connect a machine again that a version before 0.1.1 connected. Your stored keys stay on the machine.
 
@@ -55,6 +55,7 @@ The runner calls only `www.vindu.day`, and the provider of a source you turned o
 
 - **When you connect:** the name of the computer, its system and processor type, and the version of the runner.
 - **While it runs:** which sources are on and how they are doing, and the results of these sources: numbers, and short texts that belong to them. The texts are the names of services, repositories, workflows and products.
+- **When your own AI [builds a widget](#build-a-widget-with-your-own-ai):** the files of the widget and, if it has a script, what one run of the script printed. vindu answers with the names of your data. The text of the script stays on your machine.
 - **Not sent:** your keys, the text of your AI sessions, commit messages, and the paths of the folders and files you named. The name of a repository's own folder is sent, because it is the name of the repository on your board.
 - **From your own program:** everything it prints as data goes to the board, texts too. Its error output stays on your machine.
 
@@ -72,6 +73,27 @@ For another source, name it with its options, such as `vindu preview git --folde
 
 It calls nothing at vindu, stores nothing and changes no setting. The data comes from the same code that makes a real push. The source itself runs as always: `github`, `stripe` and `analytics` ask their provider, and `script` starts your program. On a machine that is connected it shows the sources that are on now, as a first push would hold them. If a push would hold one of your stored keys, the preview prints the key's name in its place and warns you. It knows a key as you stored it, also as a number, and the private key inside the file for `analytics`. It does not know a key that your own script has changed or cut.
 
+## Build a widget with your own AI
+
+Your own Claude Code or Codex can build a widget with you in a chat. It uses no credits of vindu. Press "Use my own AI" on your board, open Claude Code or Codex on this machine and paste the text that the board gives you. The code in it works for one day and on one machine. The AI then runs these commands itself:
+
+- `vindu guide` prints how a widget is built. It is part of the runner and calls nobody.
+- `vindu keys <code>` prints the names of all your data on vindu, with their units and fields. It never prints a value.
+- `vindu draft <code> <folder>` checks the widget in this folder and sends it to your board as a private preview. Only you can add it, with "Add to board".
+- `vindu finish <code>` starts the script of a widget that you added.
+
+No command asks a question, because an AI would answer it.
+
+If the data is not on vindu yet, your AI makes a script that brings it:
+
+- With the draft, vindu copies the script to `~/vindu-scripts/<name>` and runs it there once, for at most 30 seconds, with an almost empty environment. **What this run prints goes to vindu before you have seen it.** You see it at the preview. It is deleted when you add or discard the draft.
+- A run that prints one of your stored keys is not sent. vindu knows a key as you stored it, not one that the script has changed or cut.
+- Only `vindu finish <code>` lets the script run regularly, and only when it is the same file as the one that you added. Later runs send whatever the script prints then, without asking again.
+- The script before it stays beside the new one as `before`. The script of another chat, or one of your own, is never replaced.
+- If you turned your scripts off, none of these commands turns them on again.
+
+The script runs before you have said yes to anything, with all the rights of your account. Your AI can start programs on this machine without vindu too. The button on the board decides what is on your board, and does not guard your machine.
+
 ## On your board
 
 [The help](https://www.vindu.day/help) goes on where this page ends: how to [ask for a widget](https://www.vindu.day/help/widgets), and how to [send your own data](https://www.vindu.day/help/push) from a script, a server or an iPhone, with a push key and without this runner. [What vindu stores](https://www.vindu.day/help/data) is there too.
@@ -79,7 +101,7 @@ It calls nothing at vindu, stores nothing and changes no setting. The data comes
 ## What it does not protect against
 
 - **Other programs of your account.** They can read `~/.vindu`, with the keys in it, and change the settings. The files are not encrypted.
-- **Your own program in `script`.** It runs with all the rights of your account. The runner does not look at what it does.
+- **Your own program in `script`.** It runs with all the rights of your account, also one that your AI wrote. The runner does not look at what it does.
 - **The sign-in of `gh`.** GitHub has no permission that only reads private repositories, so that sign-in could also write. The runner only reads with it.
 - **Someone with access to vindu's servers.** What you turn on is stored there, and it is not encrypted in a way that only you can open. Turn on only what you want there.
 - **A stolen release page.** The checksums lie beside the files. They find a damaged download, not a swapped one. The Mac app also has a signature. The Linux files have none.
@@ -91,7 +113,7 @@ It calls nothing at vindu, stores nothing and changes no setting. The data comes
 vindu uninstall
 ```
 
-This removes the program, its settings and its keys. What was sent stays on your board until you delete it there. Remove the machine there too, under Settings, Machines. [All the steps](https://www.vindu.day/help/remove), also for your account.
+This removes the program, its settings and its keys. The scripts in `~/vindu-scripts` stay, because they are yours: delete that folder too if you do not need them. What was sent stays on your board until you delete it there. Remove the machine there too, under Settings, Machines. [All the steps](https://www.vindu.day/help/remove), also for your account.
 
 ## Build it yourself
 

@@ -5,7 +5,7 @@
 // Times are whole Unix seconds. Every route is under /api/v1.
 
 /** Same as "version" in package.json. The board does not use it for the update notice, see PUBLISHED_RUNNER in the web app. */
-export const RUNNER_VERSION = "0.1.2";
+export const RUNNER_VERSION = "0.1.3";
 
 // --- Limits ---
 
@@ -24,6 +24,10 @@ export const LIMITS = {
   pointMaxAheadSec: 5 * 60,
   intervalMinSec: 60,
   intervalMaxSec: 86_400,
+
+  // runner/make/draft
+  /** Bytes of the JSON text of `data`. With 100 KB of code the whole body stays under 300 KB, where the web app cuts it off. */
+  draftDataBytes: 128 * 1024,
 
   // runner/next
   nextBytes: 64 * 1024,
@@ -115,6 +119,8 @@ export type Definition = {
   intervalSec?: number;
 };
 export type Point = { key: string; ts: number; value: number };
+/** What a field of a document holds. "mixed": more than one of them */
+export type FieldType = "string" | "number" | "boolean" | "null" | "mixed";
 export type Snapshot = { key: string; ts: number; doc: Record<string, unknown> };
 
 /** All values of the text fields of our sources that have fixed ones, by key and path. The source sends no others, and the AI that builds a widget is told them. */
@@ -213,6 +219,38 @@ export type ItemsResponse = Item[];
 
 /** Answers 204, or 409 `changed` when the hash is not the item's or the item is already decided otherwise. DELETE has no body and answers 202. */
 export type ItemDecisionRequest = { sha256: string; state: "approved" | "rejected" };
+
+// --- POST /runner/make and /runner/make/draft --- main token only: "vindu keys", "vindu draft" and "vindu finish"
+// A person makes the code on the board. The first machine that sends it is the only one that can use it. 404 for every code that
+// does not work here: unknown, of another account or machine, over, or stopped. An AI reads what the runner prints, so the runner
+// writes the sentences itself and checks the form of each name.
+
+/** `connected`: only "vindu finish" sends it, when the script of `added` runs here: its hash. The board then says no more that a step is left. */
+export type MakeRequest = { code: string; connected?: string };
+
+/** The script of a widget: a name for isField, the SHA-256 of its file in small hex, and how often it runs, 1 to 1440 minutes. Its text stays on the machine. */
+export type MakeScript = { name: string; hash: string; everyMin: number };
+
+/** What an AI learns about a key of the account, never a value, a label or a hostname. `name` has the machine or push key in front: "studio/machine.cpu_pct" */
+export type KnownKey = { name: string; type: KeyType; unit: string | null; fields: { path: string; type: FieldType }[] | null };
+
+/**
+ * `machine`: the name of this one, which stands before "/" in the keys of its scripts. `keys`: all of the account, those with the
+ * newest data first. `waiting`: the newest draft is not on the board yet. `added`: the widget that an earlier draft became, with its size, which stays, and its script. The next draft replaces it.
+ */
+export type MakeResponse = { machine: string; keys: KnownKey[]; waiting?: true; added?: { w: number; h: number; script?: MakeScript } };
+
+/** `script` and `data` come together. `data` is what one run printed, with full keys as in a push: "script.<name>.<key>". */
+export type MakeDraftRequest = {
+  code: string;
+  widget: { title: string; w: number; h: number; css: string; html: string; js: string; keys: string[] };
+  script?: MakeScript;
+  data?: PushRequest;
+};
+/** The address of the preview on the board */
+export type MakeDraftResponse = { url: string };
+/** 422 `bad_draft`: what the AI has to repair. Nothing was stored, and an earlier draft stays. */
+export type MakeProblemsResponse = ErrorResponse & { problems: string[] };
 
 // --- The text of an item --- From M3
 // A JSON manifest, one line with ---, then the code or command. JSON text cannot hold such a line inside a string, so

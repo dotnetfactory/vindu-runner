@@ -14,7 +14,7 @@ export type Limits = { limitSec?: number; limitBytes?: number; keepEnd?: boolean
 export type RunProgram = typeof runProgram;
 
 /** Of the error output, only the end is kept. */
-const ERROR_CHARS = 2_000;
+export const ERROR_CHARS = 2_000;
 
 /** The process groups that run now. Nothing else would end them when this program ends. */
 const groups = new Set<number>();

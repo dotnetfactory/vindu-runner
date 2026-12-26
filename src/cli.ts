@@ -8,14 +8,16 @@ import { Writable } from "node:stream";
 import { inspect, parseArgs } from "node:util";
 import unitText from "../linux/vindu.service" with { type: "text" };
 import { Client, explain, isOk } from "./client";
+import { GUIDE } from "./guide";
 import { activeItems, approve, isDeleted, NOT_SHIPPED, readItems, removeHere, sourceNameOf } from "./items";
+import { draft, finish, keys } from "./make";
 import { BUILT_IN_SOURCES, DEEP_SOURCES, isName, RUNNER_VERSION, sourceOf, TOKEN_PREFIXES, type PairRequest } from "./protocol";
 import { preview, run } from "./run";
 import { isShipped, sandbox as realSandbox, type Sandbox } from "./sandbox";
 import { realClock } from "./schedule";
 import { sources as builtIn, type Source } from "./sources";
 import { personalOn } from "./sources/notice";
-import { accountOf, DEFAULT_SERVER, isBlocked, report, State, type Config, type RunState, type SourceSettings } from "./state";
+import { accountOf, DEFAULT_SERVER, hideKeys, isBlocked, report, setOn, State, type Config, type RunState } from "./state";
 
 const ITEMS_HELP = `
   vindu approve [<name>]              Read what AI wrote for this machine, and say yes or no
@@ -34,6 +36,11 @@ const HELP = `vindu ${RUNNER_VERSION}: sends numbers from this machine to your b
   vindu source off <name>             Stop sending it. Its data stays on the board
   vindu source remove <name>          Stop sending it and delete its data on the board${CONTENT_HELP}
   vindu secret set <NAME>             Store a key that a source needs, on this machine only${ITEMS_HELP}
+  vindu guide                         How your own AI builds a widget. It types this and the next three,
+                                      with the text that your board gives you
+  vindu keys <code> [<word>]          The names of your data on vindu, never a value
+  vindu draft <code> <folder>         Try the widget in this folder and send a private preview
+  vindu finish <code>                 Start the script of a widget that you added to your board
   vindu uninstall                     Remove the runner, its settings and its keys
   vindu --version`;
 
@@ -55,6 +62,7 @@ const endOnSignal = (code: number, ...more: NodeJS.Signals[]) => (["SIGTERM", "S
 export async function main(argv: string[], sources: Source[] = builtIn, sandbox: Sandbox = realSandbox): Promise<number> {
   const state = new State();
   const [command, action, name, ...rest] = argv;
+  const areWords = !argv.some((word) => word.startsWith("-")); // an AI types "draft --help" too
   try {
     if (command === "--version" && argv.length === 1) say(RUNNER_VERSION);
     else if (command === "pair") await pair(state, sources, argv.slice(1));
@@ -68,6 +76,10 @@ export async function main(argv: string[], sources: Source[] = builtIn, sandbox:
     else if (command === "approve" && argv.length <= 2 && !action?.startsWith("-")) return await approve(state, action);
     else if (command === "items" && argv.length === 1) listItems(state);
     else if (command === "remove" && argv.length === 2) removeItem(state, action);
+    else if (command === "guide" && argv.length === 1) say(GUIDE.trimEnd());
+    else if (command === "keys" && (argv.length === 2 || argv.length === 3) && areWords) return await keys(state, action, name);
+    else if (command === "draft" && argv.length === 3 && areWords) return await draft(state, action, name);
+    else if (command === "finish" && argv.length === 2 && areWords) return await finish(state, action);
     else if (command === "uninstall" && argv.length === 1) return await uninstall(state);
     else if (command === "run" && argv.length === 1) {
       endOnSignal(0);
@@ -76,7 +88,7 @@ export async function main(argv: string[], sources: Source[] = builtIn, sandbox:
     else {
       const missing = [...(sandbox.isMissing ? [ITEMS_HELP] : []), ...(sources.some(({ hasContent }) => hasContent) ? [] : [CONTENT_HELP])];
       say(missing.reduce((help, lines) => help.replace(lines, ""), HELP));
-      return argv.length && !(argv.length === 1 && ["help", "--help", "-h"].includes(command)) ? 2 : 0;
+      return argv.length && !(argv.length === 1 && command === "help") && !argv.some((word) => word === "--help" || word === "-h") ? 2 : 0;
     }
     return 0;
   } catch (error) {
@@ -186,13 +198,6 @@ async function turnOn(state: State, sources: Source[], name: string, args: strin
   if (config.device) await source.setUp?.();
 }
 
-function setOn({ name, usage, options }: Source, entry: SourceSettings, args: string[]) {
-  if (options) entry.options = options(args, entry.options);
-  else if (args.length) throw new Error(`${name} takes no options: ${usage}`);
-  entry.on = true;
-  entry.onSeq = Math.max(entry.onSeq + 1, seconds());
-}
-
 function turnOff(state: State, sources: Source[], name: string) {
   const { config, entry } = settingsOf(state, sources, name);
   entry.on = false;
@@ -292,20 +297,7 @@ async function show(state: State, sources: Source[], name: string | undefined, a
   const memory = Object.fromEntries(Object.entries(now.sources).map(([name, about]) => [name, about.memory]));
   const { pushes, said } = await preview({ sources: chosen.filter((s) => !isPersonal(s)), config, secrets, memory, clock: realClock });
 
-  // No source may send a key, but a script of the owner can. The screen is no place for it, and the owner must know.
-  const stored = [
-    ...Object.entries(secrets).flatMap(([name, secret]) => [[name, secret], [name, privateKey(secret)]]),
-    ...Object.entries(state.tokens() ?? {}).map(([name, token]) => [`tokens.${name}`, token]),
-  ]
-    .filter(([name, secret]) => secret && name !== "tokens.device" && name !== "tokens.server") // these are no secrets
-    .sort(([, a], [, b]) => b.length - a.length); // a key can start with another one
-  const leaked = new Set<string>();
-  const hide = (value: unknown): any => {
-    if (typeof value === "string") return stored.reduce((text, [name, secret]) => (text.includes(secret) ? (leaked.add(name), text.replaceAll(secret, () => `[${name}]`)) : text), value);
-    if (typeof value === "number") return hide(stored.find(([, secret]) => Number(secret) === value)?.[1]) ?? value;
-    if (Array.isArray(value)) return value.map(hide);
-    return value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [hide(key), hide(inner)])) : value;
-  };
+  const { hide, leaked } = hideKeys(state);
   const shown: typeof pushes = hide(pushes);
 
   say("This is what vindu would send from this machine now. Nothing goes to vindu, and nothing is stored or changed.");
@@ -332,15 +324,6 @@ async function show(state: State, sources: Source[], name: string | undefined, a
   for (const push of shown) say(JSON.stringify(push).replace(/[\x7f-\x9f]/g, (character) => `\\u00${character.charCodeAt(0).toString(16)}`));
   if (leaked.size) say(`\nCareful: a push would hold the value of ${[...leaked].join(", ")}. Above, its name stands in its place.`);
   return shown.length ? 0 : 1;
-}
-
-/** The key inside a stored file of Google, without the line end that programs often drop. Empty for any other secret. */
-function privateKey(secret: string): string {
-  try {
-    return String(JSON.parse(secret)?.private_key ?? "").trim();
-  } catch {
-    return "";
-  }
 }
 
 // --- Status ---

@@ -97,6 +97,7 @@ test("limits are those of the API contract", () => {
     pointMaxAheadSec: 300,
     intervalMinSec: 60,
     intervalMaxSec: 86_400,
+    draftDataBytes: 131_072,
     nextBytes: 65_536,
     longPollSec: 25,
     unpaidWaitSec: 300,

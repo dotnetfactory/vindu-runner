@@ -48,7 +48,9 @@ runner/src/actions.ts
 runner/src/cli.ts
 runner/src/client.ts
 runner/src/collectors.ts
+runner/src/guide.ts
 runner/src/items.ts
+runner/src/make.ts
 runner/src/protocol.ts
 runner/src/queue.ts
 runner/src/run.ts
@@ -93,6 +95,7 @@ runner/test/linux/install.test.ts
 runner/test/linux/run.sh
 runner/test/macos/bundle.test.ts
 runner/test/macos/run.sh
+runner/test/make/make.test.ts
 runner/test/personal/commands.test.ts
 runner/test/protocol.test.ts
 runner/test/release/export.ts
