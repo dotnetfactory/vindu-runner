@@ -204,9 +204,9 @@ test("a line from before the 30 days shows that the days after it had nothing", 
 });
 
 test("a log that rests since before the 30 days shows the same, and a later run claims nothing about the days it does not count", async () => {
-  const { home, claudeLog, codexLog, run } = machine();
+  const { claudeLog, codexLog, run } = machine();
   put(claudeLog("a.jsonl"), lines(claude(NOON - 40 * DAY, "m1", 1000)), NOON - 40 * DAY);
-  mkdirSync(join(home, ".codex/sessions"), { recursive: true });
+  put(codexLog("empty.jsonl"), "");
   const { days } = doc(await run(NOON), "ai_tools.by_day");
   expect([days.length, days[0]]).toEqual([30, day("2026-11-24", [0, 0])]);
   // Somebody brings an old log back while the runner runs
@@ -308,6 +308,71 @@ test("after an update the 30 days are read with the next interval, and no point 
   expect(doc(next, "ai_tools.by_day").days).toHaveLength(21);
   expect(doc(next, "ai_tools.by_day").days.at(-1)).toEqual(day("2026-12-23", [0, 37]));
   expect(doc(next, "ai_tools.usage").claude_code.this_week.tokens).toBe(37);
+});
+
+test("an account that shows up later is filled in backwards once, no line counts twice, and no point is sent again", async () => {
+  const { home, claudeLog, codexLog, run } = machine();
+  put(claudeLog("a.jsonl"), lines(claude(NOON - 3 * DAY, "m1", 100), claude(NOON - 60, "m2", 10)), NOON - 60);
+  put(codexLog("r.jsonl"), lines(meta(NOON - 60), tokens(NOON - 50, 10, 10)));
+  const gone = claudeLog("gone.jsonl");
+  put(gone, lines(claude(NOON - DAY, "g1", 1000)));
+  await run(NOON);
+  await run(NOON + FIVE);
+  rmSync(gone); // what was counted stays, also when a tool cleans up its logs
+
+  // The new account began as a copy of the first one, in a folder that is read before it
+  put(join(home, ".claude-work/projects/-made-up-secret-folder/a.jsonl"), lines(claude(NOON - 3 * DAY, "m1", 100), claude(NOON - 2 * DAY, "w1", 40), claude(NOON - 60, "m2", 10), claude(NOON + FIVE + 10, "w2", 7)));
+  put(join(home, ".codex-a/sessions/2026/12/23/r.jsonl"), lines(meta(NOON - 60), tokens(NOON - 50, 10, 10)));
+  put(join(home, ".codex-a/sessions/2026/12/20/q.jsonl"), lines(meta(NOON - 3 * DAY), tokens(NOON - 3 * DAY, 5, 5)));
+  const next = await run(NOON + 2 * FIVE);
+  expect(points(next)).toEqual({ "ai_tools.claude_code.sessions": 0, "ai_tools.claude_code.tokens": 7, "ai_tools.codex.sessions": 0, "ai_tools.codex.tokens": 0 });
+  const days = [day("2026-12-20", [1, 100], [1, 5]), day("2026-12-21", [0, 40], [0, 0]), day("2026-12-22", [1, 1000], [0, 0]), day("2026-12-23", [0, 17], [1, 10])];
+  expect(doc(next, "ai_tools.by_day").days).toEqual(days);
+  const later = await run(NOON + 3 * FIVE);
+  expect(Object.values(points(later))).toEqual([0, 0, 0, 0]);
+  expect(doc(later, "ai_tools.by_day").days).toEqual(days);
+});
+
+test("an account folder that is still empty is filled in backwards when its logs are copied into it", async () => {
+  const { home, claudeLog, run } = machine();
+  put(claudeLog("a.jsonl"), lines(claude(NOON - 60, "m1", 10)));
+  await run(NOON);
+  const folder = join(home, ".claude-work/projects/-made-up-secret-folder");
+  mkdirSync(folder, { recursive: true });
+  await run(NOON + FIVE);
+  put(join(folder, "b.jsonl"), lines(claude(NOON - 2 * DAY, "w1", 40)));
+  expect(doc(await run(NOON + 2 * FIVE), "ai_tools.by_day").days).toEqual([day("2026-12-21", [1, 40]), day("2026-12-22", [0, 0]), day("2026-12-23", [1, 10])]);
+});
+
+test("after an update from 0.1.4 the days that an account brought too late are filled in, and no point is sent again", async () => {
+  const { home, claudeLog } = machine();
+  const work = join(home, ".claude2/projects/-made-up-secret-folder/b.jsonl");
+  put(claudeLog("a.jsonl"), lines(claude(NOON - DAY, "m1", 100), claude(NOON - 60, "m2", 10)));
+  put(work, lines(claude(NOON - 2 * DAY, "w1", 40), claude(NOON - 50, "w2", 20)));
+  const size = (path: string) => readFileSync(path).length;
+  // As 0.1.4 left it: it saw the second account only after its first run
+  const memory = { days: { "2026-12-22": { claude_code: { sessions: 1, tokens: 100 } }, "2026-12-23": { claude_code: { sessions: 1, tokens: 30 } } }, first: { claude_code: "2026-12-22" }, ids: { m2: NOON - 60, w2: NOON - 50, "b.jsonl": NOON - 50 }, logs: { [claudeLog("a.jsonl")]: { at: size(claudeLog("a.jsonl")), begun: true }, [work]: { at: size(work), begun: true } } };
+  const next = check("ai_tools", await aiTools({ home }).collect(runAt(NOON + FIVE, { since: NOON, memory })));
+  expect(points(next)).toEqual({ "ai_tools.claude_code.sessions": 0, "ai_tools.claude_code.tokens": 0 });
+  expect(doc(next, "ai_tools.by_day").days).toEqual([day("2026-12-21", [1, 40]), day("2026-12-22", [1, 100]), day("2026-12-23", [1, 30])]);
+});
+
+test("a session that goes on while all 30 days are read again: its new tokens are in the points, and it is no new session", async () => {
+  const { home, claudeLog, run } = machine();
+  const log = claudeLog("a.jsonl");
+  put(log, lines(claude(NOON - 15 * MIN, "m1", 10)));
+  const { folders: _, ...memory } = (await run(NOON)).memory as any; // as 0.1.4 leaves it
+  appendFileSync(log, lines(claude(NOON + 60, "m2", 5000)));
+  const updated = check("ai_tools", await aiTools({ home }).collect(runAt(NOON + FIVE, { since: NOON, memory })));
+  expect(points(updated)).toEqual({ "ai_tools.claude_code.sessions": 0, "ai_tools.claude_code.tokens": 5000 });
+  await run(NOON + FIVE);
+
+  // The same with an account that shows up later and holds a copy of the session, which goes on in both
+  put(join(home, ".claude-work/projects/-made-up-secret-folder/a.jsonl"), readFileSync(log, "utf8") + lines(claude(NOON + FIVE + 70, "m4", 30)));
+  appendFileSync(log, lines(claude(NOON + FIVE + 60, "m3", 7)));
+  const next = await run(NOON + 2 * FIVE);
+  expect(points(next)).toEqual({ "ai_tools.claude_code.sessions": 0, "ai_tools.claude_code.tokens": 37 });
+  expect(doc(next, "ai_tools.by_day").days.at(-1)).toEqual(day("2026-12-23", [1, 5047]));
 });
 
 test("a weekly percentage comes only from a log that holds a weekly limit, and ends when the limit starts again", async () => {

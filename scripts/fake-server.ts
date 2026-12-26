@@ -33,7 +33,7 @@ export class FakeServer {
   private commands: Command[] = [];
   /** The ids of the commands that may not start any more. */
   private started = new Set<string>();
-  onRequest?: (request: Recorded) => void;
+  onRequest?: (request: Recorded) => unknown;
   private replies = new Map<string, Reply>();
   private known = new Set<string>();
   private stored = new Set<string>();
@@ -76,7 +76,7 @@ export class FakeServer {
     const token = request.headers.get("authorization")?.replace("Bearer ", "") ?? null;
     const recorded: Recorded = { at: Math.floor(this.clock.now() / 1000), method: request.method, path, query: url.search, token, body: text ? JSON.parse(text) : undefined };
     this.requests.push(recorded);
-    this.onRequest?.(recorded);
+    await this.onRequest?.(recorded);
 
     const reply = this.replies.get(path);
     if (reply && reply.times-- > 0) return Response.json(reply.body ?? { error: "Set by the test", code: reply.status === 401 ? "not_signed_in" : "test" }, { status: reply.status, headers: reply.headers });

@@ -71,7 +71,7 @@ Settings, keys and a small log are in `~/.vindu`. Only your account and an admin
 
 For another source, name it with its options, such as `vindu preview git --folder <path>`. That does not turn it on.
 
-It calls nothing at vindu, stores nothing and changes no setting. The data comes from the same code that makes a real push. The source itself runs as always: `github`, `stripe` and `analytics` ask their provider, and `script` starts your program. On a machine that is connected it shows the sources that are on now, as a first push would hold them. If your script prints one of your stored keys, the preview says so and shows nothing of that script, because a push would not send it either. vindu knows a key as you stored it, also as a number, and the private key inside the file for `analytics`. It does not know a key that your own script has changed or cut.
+It calls nothing at vindu, stores nothing and changes no setting. The data comes from the same code that makes a real push. The source itself runs as always: `github`, `stripe` and `analytics` ask their provider, and `script` starts your program. On a machine that is connected it shows the sources that are on now, as a first push would hold them. If your script prints one of your stored keys, the preview says so and shows nothing of that script, because a push would not send it either. vindu knows a key as you stored it, also as a number or broken over two lines, and the private key inside the file for `analytics`. It does not know a key that your own script has changed or cut.
 
 ## Build a widget with your own AI
 
@@ -86,7 +86,7 @@ No command asks a question, because an AI would answer it.
 
 If the data is not on vindu yet, your AI makes a script that brings it:
 
-- With the draft, vindu copies the script to `~/vindu-scripts/<name>` and runs it there once, for at most 30 seconds, with an almost empty environment. **What this run prints goes to vindu before you have seen it.** You see it at the preview. It is deleted when you add or discard the draft.
+- With the draft, vindu copies the script to `~/vindu-scripts/<name>` and runs it there once, for at most 30 seconds, with an almost empty environment. Later runs get the same one. **What this run prints goes to vindu before you have seen it.** You see it at the preview. It is deleted when you add or discard the draft.
 - If the data is at a service that needs a login, your AI asks you to type `vindu secret set <NAME>` in a terminal window of your own. The key stays on this machine. vindu gives it only to a script with the line `# vindu secrets: <NAME>` near its top. Your AI does not need to see the key, so never paste it into the chat. To delete it: `vindu secret remove <NAME>`.
 - No run that prints one of your stored keys is sent, neither the first one nor a later one. vindu knows a key as you stored it, not one that the script has changed or cut.
 - When you press "Add to board", vindu starts the script by itself, in about a minute, and only when it is the same file as the one that you added. From then on it runs regularly. Later runs send whatever else the script prints then, without asking again.

@@ -5,7 +5,7 @@
 // Times are whole Unix seconds. Every route is under /api/v1.
 
 /** Same as "version" in package.json. The board does not use it for the update notice, see PUBLISHED_RUNNER in the web app. */
-export const RUNNER_VERSION = "0.1.4";
+export const RUNNER_VERSION = "0.1.5";
 
 // --- Limits ---
 
@@ -241,8 +241,9 @@ export type ItemDecisionRequest = { sha256: string; state: "approved" | "rejecte
 // does not work here: unknown, of another account or machine, over, or stopped. An AI reads what the runner prints, so the runner
 // writes the sentences itself and checks the form of each name.
 
-/** `connected`: only "vindu finish" sends it, when the script of `added` runs here: its hash. The board then says no more that a step is left. */
-export type MakeRequest = { code: string; connected?: string };
+/** `connected`: only "vindu finish" sends it, when the script of `added` runs here: its hash. The board then says no more that a step is left.
+ * `brief`: `keys` may stay empty. Sites before runner 0.1.5 do not know it and send them all. */
+export type MakeRequest = { code: string; connected?: string; brief?: true };
 
 /** The script of a widget: a name for isField, the SHA-256 of its file in small hex, and how often it runs, 1 to 1440 minutes. Its text stays on the machine. */
 export type MakeScript = { name: string; hash: string; everyMin: number };

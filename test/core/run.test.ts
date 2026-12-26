@@ -864,14 +864,33 @@ describe("a script of a chat that waits for Add to board", () => {
     expect([m.started.length, m.asked(), m.state.waitingScripts()]).toEqual([1, before, []]);
   });
 
-  test("not another script than the one that waits here, and not while a newer draft waits", async () => {
+  test("not another script than the one that waits here", async () => {
     const m = chat();
     m.server.make!.added = { ...ADDED, script: { ...ADDED.script, hash: "b".repeat(64) } };
     await m.clock.advance(MIN);
-    m.server.make!.added = ADDED;
-    m.server.make!.waiting = true;
-    await m.clock.advance(MIN);
     expect(m.started).toEqual([]);
+  });
+
+  test("the added one starts also while a newer draft waits, once, and again when that one is added with the same script", async () => {
+    const m = chat();
+    Object.assign(m.server.make!, { added: ADDED, waiting: true });
+    await m.clock.advance(10 * MIN);
+    expect([m.started.length, m.state.waitingScripts().length]).toEqual([1, 1]);
+    m.server.make!.waiting = undefined;
+    await m.clock.advance(6 * SEC);
+    expect([m.started.length, m.state.waitingScripts()]).toEqual([2, []]);
+  });
+
+  test("asks for the short answer, and longer and longer after a refusal", async () => {
+    const m = chat();
+    m.server.reply("/runner/make", 503);
+    await m.clock.advance(10 * MIN);
+    expect(m.server.to("/runner/make")[0].body).toEqual({ code: "K7QM42XD", brief: true });
+    expect(m.asked()).toBeLessThan(15);
+    m.server.recover();
+    m.server.make!.added = ADDED;
+    await m.clock.advance(6 * MIN);
+    expect(m.started).toHaveLength(1);
   });
 
   test("tries three times, half a minute apart, says why in the log and stops", async () => {

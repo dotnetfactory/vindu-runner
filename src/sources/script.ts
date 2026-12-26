@@ -1,7 +1,7 @@
 // The owner's own programs. Each prints the body of a push as JSON, and its keys get "script.<name>." in front.
 import { accessSync, closeSync, constants, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { isField, isKey, isUnit, LIMITS, type Definition, type KeyClass, type Point, type PushRequest, type Snapshot } from "../protocol";
 import { realPlace, WHY_PRIVATE } from "./folders";
@@ -30,6 +30,11 @@ function secretsOfFile(path: string): string[] {
   }
 }
 
+/** Where the script of a chat with the customer's own AI lies, see make.ts */
+export const chatFolder = (home: string, name: string) => join(home, "vindu-scripts", name);
+/** All that such a script gets beside its keys, at its trial and at every run later: what the customer said yes to is what it did with this. */
+export const chatEnv = (home: string) => ({ ...Object.fromEntries(Object.keys(process.env).map((name) => [name, undefined])), HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" });
+
 type Script = { name: string; path: string; everyMin: number };
 type Options = { scripts: Script[] };
 type Data = Required<Omit<PushRequest, "sources">>;
@@ -45,7 +50,7 @@ export function script({ home = homedir(), platform = process.platform, run = ru
     const own = Object.fromEntries(names.map((secret) => [secret, secrets[secret]]));
     // Before the run: a key that is removed during it is in its hands already. Twice, because only what it prints as data counts
     const [keys, errors] = [hideKeys?.(), hideKeys?.()];
-    const output = await run([path], { limitSec: LIMITS.collectorRunSec, limitBytes: LIMITS.pushBytes, cwd: home, env: { ...own, HOME: home }, signal, hide: errors?.hideInErrors });
+    const output = await run([path], { limitSec: LIMITS.collectorRunSec, limitBytes: LIMITS.pushBytes, cwd: home, env: { ...(path === join(chatFolder(home, name), "script") && chatEnv(home)), ...own, HOME: home }, signal, hide: errors?.hideInErrors });
     if (output.ended === "not_started") throw new Error("could not be started. The file must be there, start with a line such as #!/bin/sh, and be allowed to run (chmod +x)");
     const data = readOutput(output, `script.${name}.`, (line) => signal.aborted || log(`script ${name}: ${errors?.hide(line) ?? line}`)); // again: in one line, a key that was on two is whole
     keys?.hide(data);

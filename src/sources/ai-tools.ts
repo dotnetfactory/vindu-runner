@@ -48,6 +48,8 @@ type Memory = {
   ids: Record<string, number>;
   /** Logs that changed in the last LATE_SEC. An older one that goes on is read from its start, and the times decide. */
   logs: Record<string, Log>;
+  /** The log folders whose 30 days are counted. Missing before 0.1.5, which reads them once more. */
+  folders?: string[];
   /** Codex: the newest weekly limit found. */
   limit?: { at: number; used_pct: number; resets_at: number };
 };
@@ -64,9 +66,13 @@ export function aiTools({ home = homedir() } = {}): Source {
       if (!found.length) throw new SourceProblem("unavailable", "No session logs of Claude Code or Codex on this machine.");
 
       const from = since === undefined || !before ? slot - EVERY_SEC : since;
-      const updated = since !== undefined && before && !before.days; // 0.1.1 and older remembered weeks
+      // An account that shows up later brings its old logs. 0.1.1 and older remembered weeks
+      const added = found.flatMap(({ folders }) => folders).filter((folder) => !before?.folders?.includes(folder));
+      // One without a log waits: its logs can still be copied into it
+      const withLogs = (await Promise.all(added.map(async (folder) => ((await logsBelow(folder)).length ? [folder] : [])))).flat();
+      const updated = since !== undefined && before && (!before.days || withLogs.length > 0);
       if (updated && from >= slot) return {}; // a late line of the last interval still belongs to the next points
-      const fresh = since === undefined || !before?.days;
+      const fresh = since === undefined || !before || updated;
       const memory: Memory = fresh ? { days: {}, first: {}, ids: {}, logs: {} } : structuredClone(before);
       const dates = last30Days(dayOf(now));
       const [thisWeek, lastWeek] = [monday(now), monday(monday(now) - 86_400)].map(dayOf);
@@ -76,7 +82,7 @@ export function aiTools({ home = homedir() } = {}): Source {
       if (fresh || from < slot) {
         for (const { tool } of found) counts[tool] = { sessions: 0, tokens: 0 };
         const oldest = fresh ? new Date(`${dates[0]}T00:00`).getTime() / 1000 : from - LATE_SEC;
-        // The first run reads 30 days for the documents, but only the last interval becomes points. After an update they go on where 0.1.1 stopped.
+        // The first run reads 30 days for the documents, but only the last interval becomes points. After an update, and with a new account, they go on where they stopped.
         const isPoint = (at: number, told: boolean) => (updated ? !told && at >= from - LATE_SEC : !fresh || at >= from);
         const logs: Memory["logs"] = {};
         for (const { tool, folders } of found) {
@@ -105,6 +111,8 @@ export function aiTools({ home = homedir() } = {}): Source {
           }
         }
         memory.logs = logs;
+        memory.folders = [...(before?.folders ?? []), ...withLogs];
+        if (updated && before.days) keepMore(memory, before);
         memory.days = Object.fromEntries(Object.entries(memory.days).filter(([date]) => date >= dates[0]));
         memory.ids = Object.fromEntries(Object.entries(memory.ids).filter(([, at]) => at >= slot - LATE_SEC));
       }
@@ -139,6 +147,19 @@ export function aiTools({ home = homedir() } = {}): Source {
   };
 }
 
+/** After all 30 days were read again: what was counted stays, also when its log is deleted since.
+ * shortcut: on a day with both a deleted log and new use, the larger number counts and not the sum. Better only with an id kept for each line of 30 days. */
+function keepMore(memory: Memory, { days, first, limit }: Memory) {
+  for (const [date, tools] of Object.entries(days)) {
+    for (const [name, { sessions, tokens }] of Object.entries(tools)) {
+      const now = ((memory.days[date] ??= {})[name as Tool] ??= { sessions: 0, tokens: 0 });
+      Object.assign(now, { sessions: Math.max(now.sessions, sessions), tokens: Math.max(now.tokens, tokens) });
+    }
+  }
+  for (const [name, date] of Object.entries(first)) if (!(memory.first[name as Tool]! <= date)) memory.first[name as Tool] = date;
+  if (limit && !(memory.limit && memory.limit.at > limit.at)) memory.limit = limit;
+}
+
 /** The log folders of all accounts of a tool. Two names can lead to one folder, and that one counts once. */
 async function foldersOf(tool: Tool, home: string): Promise<string[]> {
   const { folder, logs } = TOOLS[tool];
@@ -169,12 +190,12 @@ async function logsBelow(folder: string): Promise<Found[]> {
 
 type Reading = {
   memory: Memory;
-  /** What 0.1.1 had read, at the first run after an update. */
+  /** What was read before, when all 30 days are read again. */
   before?: Pick<Memory, "ids" | "logs">;
   slot: number;
   /** Older lines were counted by an earlier run, or are not wanted. */
   oldest: number;
-  /** `told`: 0.1.1 had counted it. */
+  /** `told`: an earlier run had counted it. */
   add(what: keyof Count, at: number, amount: number, told: boolean): void;
   /** There is something from before `oldest`. */
   older(): void;
@@ -203,9 +224,10 @@ async function readLog(tool: Tool, path: string, { memory, before, slot, oldest,
         if (Number.isNaN(at)) throw new Error("no time");
         if (at >= slot) return false; // for the next run
         if (at < oldest) older();
-        const told = start < (before?.logs[path]?.at ?? 0) || (take.id !== undefined && Object.hasOwn(before?.ids ?? {}, take.id));
+        const isIn = (id = "") => Object.hasOwn(before?.ids ?? {}, id);
+        const told = start < (before?.logs[path]?.at ?? 0) || isIn(take.id);
         if (take.session && !log.begun && at >= oldest && !Object.hasOwn(memory.ids, name)) {
-          add("sessions", at, 1, told);
+          add("sessions", at, 1, told || isIn(name));
           memory.ids[name] = at;
         }
         if (take.session !== undefined) log.begun = true;

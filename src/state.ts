@@ -198,7 +198,29 @@ export class State {
       else rmSync(join(this.dir, `chats/${code}.json`), { force: true });
     });
   }
+  /** For a "vindu draft" that tries a script. Says later if "vindu source off script" was typed since, which takes all of this folder away. */
+  isTrying(): () => boolean {
+    const name = `chats/trying-${process.pid}`;
+    this.alone(() => this.write(name, {}));
+    process.on("exit", () => rmSync(join(this.dir, name), { force: true }));
+    return () => existsSync(join(this.dir, name));
+  }
   forgetAllWaiting = () => this.alone(() => rmSync(join(this.dir, "chats"), { recursive: true, force: true }));
+
+  /**
+   * The newest "vindu pair" counts, because an older one can go on in a window that nobody sees any more. Says later which one
+   * is the newest: this one, another one, or none because "vindu uninstall" took the folder away.
+   */
+  startPairing(): () => "this" | "another" | "none" {
+    const id = crypto.randomUUID();
+    this.alone(() => this.write("pairing.json", id));
+    const which = () => {
+      const newest = this.read("pairing.json");
+      return newest === id ? "this" : newest ? "another" : "none";
+    };
+    process.on("exit", () => which() === "this" && rmSync(join(this.dir, "pairing.json")));
+    return which;
+  }
 
   /** Does nothing after "vindu uninstall" took the folder away. */
   writeRun(run: RunState) {
@@ -215,8 +237,9 @@ export class State {
     appendFileSync(file, `${new Date().toISOString()} ${text}\n`, { mode: 0o600 });
   };
 
+  /** Not while a "vindu pair" writes: that one looks for the folder first */
   remove() {
-    rmSync(this.dir, { recursive: true, force: true });
+    this.alone(() => rmSync(this.dir, { recursive: true, force: true }));
   }
 
   private read(name: string) {
@@ -306,20 +329,23 @@ export function hideKeys(state: State, given: Secrets = {}) {
     .map(([name, secret]) => [name, secret?.trim()])
     .filter(([name, secret]) => secret && name !== "tokens.device" && name !== "tokens.server") // these are no secrets
     // As it was pasted, but a program can drop a space around it; in JSON; and in a web address, which an error often names
-    .flatMap(([name, secret]) => [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret), String(new URLSearchParams([["", secret]])).slice(1)].map((form) => [name, form]));
+    .flatMap(([name, secret]) => [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret), String(new URLSearchParams([["", secret]])).slice(1)].map((form) => [name, form.replace(/\s+/g, "")]));
   const leaked = new Set<string>();
-  /** The names in place of the keys. All places are looked up in `text` as it is, so no key is cut by the name of another one. */
+  /** The names in place of the keys. All places are looked up in `text` as it is, so no key is cut by the name of another one. Without white space, because a tool can break a line inside a key. */
   const masked = (text: string, isCut = false) => {
+    const from: number[] = []; // where each character of `bare` stands in `text`
+    const bare = text.replace(/\s+|\S/g, (part, at) => (part.trim() ? (from.push(at), part) : ""));
     const places: { from: number; to: number; name: string }[] = [];
+    const add = (start: number, length: number, name: string) => places.push({ from: from[start], to: from[start + length - 1] + 1, name });
     for (const [name, secret] of stored) {
-      for (let at = text.indexOf(secret); at >= 0; at = text.indexOf(secret, at + 1)) places.push({ from: at, to: at + secret.length, name });
+      for (let at = bare.indexOf(secret); at >= 0; at = bare.indexOf(secret, at + 1)) add(at, secret.length, name);
       // Half a key at both ends. From 4 characters on: fewer say nothing about a key, and stand at the end of many a word
       const half = (isThere: (length: number) => boolean) => {
         for (let length = isCut ? secret.length - 1 : 0; length >= 4; length--) if (isThere(length)) return length;
       };
-      const [end, start] = [half((length) => text.startsWith(secret.slice(-length))), half((length) => text.endsWith(secret.slice(0, length)))];
-      if (end) places.push({ from: 0, to: end, name });
-      if (start) places.push({ from: text.length - start, to: text.length, name });
+      const [end, start] = [half((length) => bare.startsWith(secret.slice(-length))), half((length) => bare.endsWith(secret.slice(0, length)))];
+      if (end) add(0, end, name);
+      if (start) add(bare.length - start, start, name);
     }
     let [shown, done] = ["", 0];
     for (const { from, to, name } of places.sort((a, b) => a.from - b.from || b.to - a.to)) {

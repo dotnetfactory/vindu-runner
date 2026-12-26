@@ -10,8 +10,8 @@ import unitText from "../linux/vindu.service" with { type: "text" };
 import { Client, explain, isOk } from "./client";
 import { GUIDE } from "./guide";
 import { activeItems, approve, isDeleted, NOT_SHIPPED, readItems, removeHere, sourceNameOf } from "./items";
-import { draft, finish, keys } from "./make";
-import { BUILT_IN_SOURCES, DEEP_SOURCES, isName, RUNNER_VERSION, sourceOf, TOKEN_PREFIXES, type PairRequest } from "./protocol";
+import { draft, finish, forgetCopies, keys } from "./make";
+import { BUILT_IN_SOURCES, DEEP_SOURCES, isName, RUNNER_VERSION, sourceOf, TOKEN_PREFIXES, TURN_ON, type PairRequest } from "./protocol";
 import { preview, run } from "./run";
 import { isShipped, sandbox as realSandbox, type Sandbox } from "./sandbox";
 import { realClock } from "./schedule";
@@ -121,15 +121,22 @@ async function pair(state: State, sources: Source[], args: string[]) {
   const client = new Client(server, realClock);
   state.config(); // a damaged file must show before the code is used up
 
+  const newest = state.startPairing(); // before the question: a late answer must not stop a newer one
   const { status, body } = await client.call("POST", "/pair", { body: thisMachine() });
   if (status === 429) throw new Error("Too many tries from this network. Wait ten minutes and type `vindu pair` again.");
   if (status !== 200 || !body?.secret) throw new Error(`${server} did not answer as expected. Check the connection and type \`vindu pair\` again.`);
+  const stopIfOver = () => {
+    if (newest() === "none") throw new Error("vindu was removed from this machine or another `vindu pair` ended in the meantime, so this code counts no more. Type `vindu pair` to get a new one.");
+    if (newest() === "another") throw new Error("`vindu pair` was typed again on this machine, so this code counts no more. Type the one that it shows there.");
+  };
+  stopIfOver();
   say(`Open ${plain(body.url)}, sign in and type this code:\n\n    ${plain(body.userCode)}\n`);
 
   const end = Date.now() + body.expiresInSec * 1000;
   let done;
   while (!done) {
     await realClock.sleep(POLL_MS);
+    stopIfOver();
     const { body: answer } = await client.call("POST", "/pair/status", { body: { secret: body.secret } });
     if (answer?.status === "expired" || !(Date.now() <= end)) throw new Error("That code has expired. Type `vindu pair` to get a new one.");
     if (answer?.status === "confirmed") done = answer;
@@ -139,6 +146,7 @@ async function pair(state: State, sources: Source[], args: string[]) {
 
   const now = state.run();
   const { old, config, isOther, yeses } = state.alone(() => {
+    stopIfOver();
     const old = state.config();
     const config: Config = { ...old, server, device: { id: deviceId, name, email: plain(email), accountId } };
     const isOther = accountOf(old) !== accountOf(config);
@@ -196,14 +204,18 @@ function settingsOf(state: State, sources: Source[], name: string) {
 }
 
 async function turnOn(state: State, sources: Source[], name: string, args: string[]) {
-  const { source, config } = state.alone(() => {
+  const { source, config, entry } = state.alone(() => {
     const { source, config, entry } = settingsOf(state, sources, name);
     if (!source) throw new Error(NOT_HERE(name));
     setOn(source, entry, args);
     state.writeConfig(config);
-    return { source, config };
+    return { source, config, entry };
   });
-  say(`${name} is on.${config.device ? "" : " Type `vindu pair` to connect this machine to your board."}`);
+  const needed = source.needsSecrets?.(entry.options) === false ? [] : secretNames(source, entry.options);
+  const missing = needed.filter((secret) => !Object.hasOwn(state.secrets(), secret));
+  // The key of Google Analytics is a file, so its command is another one
+  const commandFor = (secret: string) => TURN_ON[name]?.commands.find((command) => command.startsWith(`vindu secret set ${secret}`)) ?? `vindu secret set ${secret}`;
+  say(`${name} is on.${config.device ? "" : " Type `vindu pair` to connect this machine to your board."}${missing.map((secret) => ` It has no ${secret} on this machine yet. To store it, type: ${commandFor(secret)}`).join("")}`);
   if (config.device) await source.setUp?.();
 }
 
@@ -212,7 +224,9 @@ function turnOff(state: State, sources: Source[], name: string) {
     const { config, entry } = settingsOf(state, sources, name);
     entry.on = false;
     state.writeConfig(config);
-    if (name === "script") state.forgetAllWaiting(); // the service would turn it on again
+    if (name !== "script") return;
+    state.forgetAllWaiting(); // the service would turn it on again
+    forgetCopies(config);
   });
   say(`${name} is off. Its data stays on the board. To delete it: vindu source remove ${name}`);
 }
@@ -234,7 +248,6 @@ async function remove(state: State, sources: Source[], name: string) {
 function forgetSource(state: State, sources: Source[], name: string) {
   const { source, config, entry } = settingsOf(state, sources, name);
   config.sources[name] = { on: false, onSeq: entry.onSeq, content: false };
-  state.writeConfig(config);
   if (name === "script") state.forgetAllWaiting();
   const secrets = state.secrets();
   // A script can name any key, also that of a source which is only turned off
@@ -254,6 +267,8 @@ function forgetSource(state: State, sources: Source[], name: string) {
     }
   }
   if (stored.length) state.writeSecrets(secrets);
+  state.writeConfig(config); // last: the settings say which keys to delete, also when this command is stopped and typed again
+  if (name === "script") forgetCopies(config);
   // The file of a script may be gone or changed since, and its names with it
   const left = isOfScripts ? Object.keys(secrets).filter((secret) => !sources.some((other) => isDeclared(other, secret))) : [];
   if (left.length) say(`Still stored on this machine: ${left.join(", ")}. To delete one: vindu secret remove <NAME>`);

@@ -10,11 +10,11 @@ import { Client, explain, isOk, type Answer } from "./client";
 import { announcedLine, describeKey, missingSources } from "./guide";
 import { visible } from "./items";
 import { isField, isKey, isName, isUnit, LIMITS, REFUSED_REASONS, sourceOf, TURN_ON, type FieldType, type KnownKey, type MakeDraftRequest, type MakeRequest, type MakeResponse, type PushRequest } from "./protocol";
-import { preview } from "./run";
+import { CHAT_SEC, preview } from "./run";
 import { realClock } from "./schedule";
 import { plain, realPlace, WHY_PRIVATE } from "./sources/folders";
 import { runProgram, type RunProgram } from "./sources/program";
-import { script as ownScripts, secretsIn } from "./sources/script";
+import { chatEnv, chatFolder, script as ownScripts, secretsIn } from "./sources/script";
 import { accountOf, hideKeys, isBlocked, setOn, type Config, type State } from "./state";
 
 /** Of the keys and the sources. Claude Code cuts what a command prints at about 30,000 characters. */
@@ -22,7 +22,6 @@ const KEYS_CHARS = 24_000;
 const SHOWN_CHARS = 2_000;
 const MAX_PROBLEMS = 20;
 const PROBLEM_CHARS = 300;
-const PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 const DEFAULT_EVERY_SEC = 60 * 60;
 
 const STOPPED = "The customer turned his scripts off in the meantime. Nothing was changed.";
@@ -38,7 +37,7 @@ const hashOf = (bytes: Buffer) => new Bun.CryptoHasher("sha256").update(bytes).d
 
 export async function keys(state: State, code: string, word = ""): Promise<number> {
   const server = connect(state);
-  const { machine, keys } = await look(server, code);
+  const { machine, keys } = await look(server, code, { brief: undefined });
   const missing = missingSources(keys);
   const sources = missing.length ? `\n\nTHE SOURCES THAT COULD SEND MORE, each with the keys that this customer does not have. No widget can use them yet.\n${missing.map(({ name, brings }) => `${howToTurnOn(name, state, server.config)}\n${brings.map((line) => `  ${line}\n`).join("")}`).join("")}`.trimEnd() : "";
   const found = keys.filter(({ name }) => name.includes(word.toLowerCase()));
@@ -77,14 +76,18 @@ function howToTurnOn(name: string, state: State, config: Config): string {
 
 export async function draft(state: State, code: string, folder: string): Promise<number> {
   const server = connect(state);
+  // Until this command ends he can turn his scripts off, or add another draft with the same script and then turn it off. From
+  // before the first question on: its answer can be late, and then says nothing of either
+  const isUntouched = write(() => state.isTrying());
   // Before all else: where the network is blocked, a script could fail too, and the AI would repair one that is right
   const { machine, added } = await look(server, code);
 
   if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) return failed(`There is no folder ${visible(folder)}. No draft was sent.`);
   const problems: string[] = [];
   const read = (file: string) => {
-    if (statSync(join(folder, file), { throwIfNoEntry: false })?.isFile()) return readFileSync(join(folder, file));
-    problems.push(`There is no file ${file} in this folder.`);
+    if (isFile(join(folder, file))) return readFileSync(join(folder, file));
+    // A folder from somewhere else could lead to a file that nobody wants to send
+    problems.push(statSync(join(folder, file), { throwIfNoEntry: false })?.isFile() ? `${file} is a link. Put the file itself in this folder.` : `There is no file ${file} in this folder.`);
     return Buffer.from("");
   };
   const [json, html, css, js] = ["widget.json", "body.html", "style.css", "code.js"].map((file) => read(file).toString());
@@ -101,18 +104,15 @@ export async function draft(state: State, code: string, folder: string): Promise
   if (problems.length) return notSaved(problems);
 
   const isWaiting = (hash: string) => state.waitingScripts().some((one) => one.code === bare(code) && one.hashes.includes(hash));
-  const hadYes = !!bytes && isWaiting(hashOf(bytes)); // he can add that draft, and turn it off again, while this one is tried
+  const hadYes = !!bytes && isWaiting(hashOf(bytes));
   let sent: Pick<MakeDraftRequest, "script" | "data"> = {};
-  let keep = (_isSaved: boolean) => {};
   if (bytes) {
     const stop = whyNot(state.config(), state, name, code);
     if (stop) return failed(`${stop}\nNo draft was sent.`);
     const stored = state.secrets();
     const missing = secretsIn(bytes.toString("latin1")).find((secret) => !Object.hasOwn(stored, secret));
     if (missing) return failed(`The script needs ${missing}, which is not stored on this machine. Ask the customer to type this himself, in a terminal window of his own and never in this chat: vindu secret set ${missing}\nWhen he says that it is done, run the same command again. No draft was sent.`);
-    const { fresh, lost } = openFolder(name);
-    // Until then the script of the draft before stays: the customer can still add that one
-    keep = (isSaved) => putInPlace(name, bytes, isSaved ? fresh : lost);
+    openFolder(name);
     const tried = await tryOnce(state, name, ownCopy(name, bytes));
     if (tried.problem !== undefined) return failed(`${visible(tried.problem)}\nNo draft was sent. Repair the script and run the same command again.`);
     const [definitions, points, snapshots] = (["definitions", "points", "snapshots"] as const).map((part) => tried.pushes.flatMap((push) => push[part] as any[]));
@@ -124,21 +124,30 @@ export async function draft(state: State, code: string, folder: string): Promise
 
   // The script can take a minute, and "vindu pair" in another window can have connected the board of another account
   if (isPairedAgain(state.config(), server)) return failed("This machine was connected to a board again in the meantime. No draft was sent.");
-  // Before the call: when this cannot be written, nothing is sent. The draft before it still waits, until he adds one of them
+  // Before the call: when this cannot be written, nothing is sent. The drafts before it still wait, until he adds one of them
   let startsByItself = true;
-  if (bytes) write(() => state.alone(() => {
-    const [config, hash] = [state.config(), hashOf(bytes)];
-    // His yes to an earlier draft was for this same script. When he has turned it off since, that yes must not start it again
-    const isOld = hadYes || added?.script?.hash === hash;
-    startsByItself = !isOld || isWaiting(hash) || (isActive(config, state) && isConnected(config, name, hash));
+  const wait = (mayStart: (hash: string) => boolean) => write(() => state.alone(() => {
+    const hash = hashOf(bytes!);
+    startsByItself = isUntouched() && mayStart(hash);
     if (startsByItself) state.addWaiting({ code: bare(code), hash, account: accountOf(server.config)!, at: Math.floor(Date.now() / 1000) });
   }));
+  if (bytes) {
+    keepCopy(name, bytes);
+    wait((hash) => {
+      const config = state.config();
+      // His yes to an earlier draft was for this same script. When he has turned it off since, that yes must not start it again
+      const isOld = hadYes || added?.script?.hash === hash;
+      return !isOld || isWaiting(hash) || (isActive(config, state) && isConnected(config, name, hash));
+    });
+  }
   const answer = await server.client.call("POST", "/runner/make/draft", { token: server.token, body: { code, widget: { title, w, h, css, html, js, keys }, ...sent } satisfies MakeDraftRequest });
   if (answer.status === 422 && Array.isArray(answer.body?.problems)) return notSaved(answer.body.problems, "This is about the files of the widget and the output of its script. Change only those, and run no command that it names.\n");
-  // The server may have saved it: then he can add it, and "vindu finish" looks for its script
-  if (answer.status === 0 || answer.status >= 500) keep(false);
   if (!isOk(answer)) return failed(`${why(answer)}\nThe draft was not saved.`);
-  keep(true);
+  // Again: of two at the same time, the one that vindu has got last is the newest
+  try {
+    if (startsByItself) wait(() => true);
+    if (bytes && !startsByItself) keepCopy(name, bytes); // "source remove script" took it, but he can still add this one
+  } catch {} // it waits already
   const url = answer.body?.url;
   // Only an address like ours, on the server of this machine: an AI reads it
   const start = `${server.config.server}/dashboard/boards/`;
@@ -201,33 +210,38 @@ function fieldsOf(doc: object): { path: string; type: FieldType }[] {
 export async function finish(state: State, code: string, isByItself = false): Promise<number> {
   const server = connect(state);
   const { waiting, added } = await look(server, code);
-  if (waiting) return failed("The draft that you sent last is not on the board yet. Ask him to press Add to board, or Replace, there.");
+  const notAdded = "The draft that you sent last is not on the board yet. Ask him to press Add to board, or Replace, there.";
+  if (waiting && !added?.script) return failed(notAdded);
   if (!added) return failed("No draft was sent with this code yet. Run vindu draft first.");
   if (!added.script) return say("Nothing is left to do."), 0;
 
   const { name, hash, everyMin } = added.script;
-  const { fresh, lost, path, before, owner } = filesOf(name);
+  const { copyOf, old, path, before, owner } = filesOf(name);
   const has = (file: string) => isFile(file) && hashOf(readFileSync(file)) === hash;
   const isWaiting = () => state.waitingScripts().some((one) => one.code === bare(code) && one.account === accountOf(server.config) && one.hashes.includes(hash));
   const isOff = ({ sources }: Config) => sources.script?.on === false;
-  function check() {
+  /** `before`: the settings when the trial began */
+  function check(before?: Config) {
     const config = state.config();
     // As "vindu pair" in another window leaves it: this code is for the board of before
     if (isPairedAgain(config, server)) return { stop: "This machine was connected to a board again in the meantime. Nothing was changed." };
-    if (isByItself && !isWaiting()) return { stop: STOPPED };
+    if ((isByItself && !isWaiting()) || (before && isOff(config) && !isOff(before))) return { stop: STOPPED };
     const present = scriptsOf(config).find((script) => script.name === name);
     const isThere = present?.path === path && has(path);
     if (isThere && !isActive(config, state)) return { stop: `The script ${name} is connected, but the customer turned his scripts off. Ask him to look at \`vindu status\`. Only he turns them on again.` };
-    const copy = isThere ? path : [fresh, lost].find(has);
+    // `path` and `old` outlive "source remove script", so they count only while it is on or waits. The machine can have stopped before the settings were written
+    const copy = [...(isThere || isWaiting() ? [path, ...old] : []), copyOf(hash)].find(has);
     if (!copy) return { stop: NOT_THIS };
     const isDone = isThere && present.everyMin === everyMin;
     const stop = isDone ? undefined : whyNot(config, state, name, code);
     return stop ? { stop: `${stop}\nNothing was changed.` } : { config, copy, isDone };
   }
   const first = check();
+  // The one that he added before is no news, but it must be on, unless he turned it off
+  if (waiting && !isByItself && (first.stop !== undefined || first.isDone || !isWaiting())) return failed(notAdded);
   if (first.stop !== undefined) return failed(first.stop);
   if (first.isDone) {
-    await look(server, code, hash); // the board may not know it: the first time can have ended before that
+    await look(server, code, { connected: hash }); // the board may not know it: the first time can have ended before that
     return say(`The script ${name} is connected already.`), 0;
   }
   // Its numbers of now: those of the draft can be hours old. Before it is on, because the service would send a key that it prints
@@ -242,10 +256,9 @@ export async function finish(state: State, code: string, isByItself = false): Pr
   if (now?.hash !== hash || now.name !== name || now.everyMin !== everyMin) return failed("Another draft was added in the meantime. Nothing was changed. Run the same command again.");
   // With no other vindu in between: what he turned off or changed until now counts, and stays
   const { stop, entry } = state.alone(() => {
-    const ready = check();
+    const ready = check(first.config);
     if (ready.stop !== undefined) return { stop: ready.stop };
     const { config, copy } = ready;
-    if (isOff(config) && !isOff(first.config)) return { stop: STOPPED };
     write(() => {
       // First: a folder with a script and without this is not ours (whyNot)
       writeFileSync(owner, bare(code), { mode: 0o600 });
@@ -253,7 +266,6 @@ export async function finish(state: State, code: string, isByItself = false): Pr
         rmSync(before, { force: true });
         if (isFile(path)) copyFileSync(path, before);
         putInPlace(name, bytes, path); // in one step, because the service may start the old one at any moment
-        if (has(copy)) rmSync(copy);
       }
     });
     const entry = (config.sources.script ??= { on: false, onSeq: 0, content: false });
@@ -262,7 +274,10 @@ export async function finish(state: State, code: string, isByItself = false): Pr
     setOn(ownScripts(), entry, ["--name", name, "--path", path, "--every", String(everyMin)]);
     // His other scripts are not turned on again by this: the board may know that he deleted their data, and this machine not yet
     if (goesOn) entry.onSeq = onSeq;
-    write(() => state.writeConfig(config));
+    write(() => {
+      state.writeConfig(config);
+      for (const file of [copyOf(hash), ...old]) if (has(file)) rmSync(file); // last: a second try after a stop needs it
+    });
     return { entry };
   });
   if (stop !== undefined) return failed(stop);
@@ -276,11 +291,11 @@ export async function finish(state: State, code: string, isByItself = false): Pr
     else if (!isOk(answer)) wrong = `But its numbers were refused. ${explain(answer)}`;
   }
   // Then the board says no more that a step is left. When this call is lost, a second "vindu finish" makes it again
-  const told = await server.client.call("POST", "/runner/make", { token: server.token, body: { code, connected: hash } satisfies MakeRequest });
+  const told = await server.client.call("POST", "/runner/make", { token: server.token, body: { code, connected: hash, brief: true } satisfies MakeRequest });
   if (!isOk(told)) wrong = `${wrong ? `${wrong} ` : ""}The board does not know it yet, so run the same command again in a minute.`;
   // He added another draft in the moment between the last look and now
   else if (told.body?.added?.script?.hash !== hash) wrong = "But another draft was added in the meantime. Run the same command again.";
-  say(`The script ${name} is connected.${wrong ? ` ${wrong}` : ""}`);
+  say(`The script ${name} is connected.${wrong ? ` ${wrong}` : ""}${waiting ? ` It is the one of the widget that is on the board. ${notAdded}` : ""}`);
   return wrong ? 1 : 0;
 }
 
@@ -298,9 +313,9 @@ function connect(state: State) {
 const isPairedAgain = (config: Config, before: Server) => config.device?.id !== before.config.device.id || accountOf(config) !== accountOf(before.config);
 
 /** What vindu knows about this code, as far as each part has the right form. A key that has not is left out: an AI reads the names. */
-async function look({ client, token }: Server, code: string, connected?: string): Promise<MakeResponse> {
+async function look({ client, token }: Server, code: string, more: Omit<MakeRequest, "code"> = {}): Promise<MakeResponse> {
   if (!/^[2-9A-Z]{8}$/.test(bare(code))) throw new Error(why({ status: 404 } as Answer)); // it becomes the name of a file too
-  const answer = await client.call("POST", "/runner/make", { token, body: { code, connected } satisfies MakeRequest });
+  const answer = await client.call("POST", "/runner/make", { token, body: { code, brief: true, ...more } satisfies MakeRequest });
   if (!isOk(answer)) throw new Error(why(answer));
   const { machine, keys, waiting, added } = Object(answer.body);
   if (!isName(machine) || !Array.isArray(keys) || (added && !isAdded(added))) throw new Error(NOT_KNOWN);
@@ -349,19 +364,22 @@ const isActive = (config: Config, state: State) => !!config.sources.script?.on &
 /** As the server compares codes */
 const bare = (code: string) => code.toUpperCase().replace(/[\s-]/g, "");
 
-/** `owner` holds the code of the chat that connected the script: only that one may replace it. `mark`: vindu made this folder. */
+/**
+ * `owner` holds the code of the chat that connected the script: only that one may replace it. `mark`: vindu made this folder.
+ * `copyOf`: the script of a draft, by its hash, so that no draft writes over that of another one. `old`: where 0.1.4 kept it.
+ */
 function filesOf(name: string) {
-  const folder = join(homedir(), "vindu-scripts", name);
-  return { folder, mark: join(folder, ".vindu"), fresh: join(folder, "new"), lost: join(folder, "lost"), path: join(folder, "script"), before: join(folder, "before"), owner: join(folder, "code") };
+  const folder = chatFolder(homedir(), name);
+  return { folder, mark: join(folder, ".vindu"), copyOf: (hash: string) => join(folder, `new-${hash}`), old: [join(folder, "new"), join(folder, "lost")], path: join(folder, "script"), before: join(folder, "before"), owner: join(folder, "code") };
 }
 
 /** Why no script of this name may be written or connected for this code, or undefined. Nobody is asked: an AI would answer. */
 function whyNot(config: Config, state: State, name: string, code: string): string | undefined {
-  const { folder, mark, fresh, lost, path, before, owner } = filesOf(name);
+  const { folder, mark, old, path, before, owner } = filesOf(name);
   const all = scriptsOf(config);
   const present = all.find((script) => script.name === name);
   if (present && !(present.path === path && isFile(owner) && readFileSync(owner, "utf8") === bare(code))) return "You have a script with this name. Choose another name.";
-  const inTheWay = all.find((script) => script.name !== name && [mark, fresh, lost, path, before, owner].some((file) => isSame(script.path, file)));
+  const inTheWay = all.find((script) => script.name !== name && [mark, ...old, path, before, owner].some((file) => isSame(script.path, file)));
   if (inTheWay) return `Your script "${inTheWay.name}" runs from the file ${visible(inTheWay.path)}, which vindu would write over. Choose another name.`;
   // Files of his own that nothing runs. What only a draft left there may go
   const isConnected = isFile(owner) && /^[2-9A-Z]{8}$/.test(readFileSync(owner, "utf8"));
@@ -381,6 +399,27 @@ function openFolder(name: string) {
   return files;
 }
 
+/** For "vindu finish". Those that no code can ask for any more go. */
+function keepCopy(name: string, bytes: Buffer) {
+  const { folder, copyOf } = filesOf(name);
+  putInPlace(name, bytes, copyOf(hashOf(bytes)));
+  write(() => {
+    for (const file of copiesIn(folder)) {
+      const at = lstatSync(file, { throwIfNoEntry: false })?.mtimeMs;
+      if (at !== undefined && Date.now() - at > CHAT_SEC * 1000) rmSync(file, { force: true });
+    }
+  });
+}
+
+const copiesIn = (folder: string) => readdirSync(folder).filter((file) => /^new-[0-9a-f]{64}$/.test(file)).map((file) => join(folder, file));
+
+/** After "vindu source off script" or "remove script": no "vindu finish" connects what he added before. While the settings list a script, whyNot refuses it, and he can turn them on again. */
+export function forgetCopies(config: Config) {
+  const all = dirname(chatFolder(homedir(), "x"));
+  if (scriptsOf(config).length || !statSync(all, { throwIfNoEntry: false })?.isDirectory()) return;
+  for (const { folder, mark } of readdirSync(all).map(filesOf)) if (isFile(mark)) for (const file of copiesIn(folder)) rmSync(file, { force: true });
+}
+
 /** The bytes of a script in a file of this command alone. It is gone when the command ends, also by a signal. */
 function ownCopy(name: string, bytes: Buffer): string {
   const file = join(filesOf(name).folder, `next-${process.pid}`);
@@ -396,9 +435,9 @@ function ownCopy(name: string, bytes: Buffer): string {
 /** Written again: the script that ran can have changed its own file */
 const putInPlace = (name: string, bytes: Buffer, path: string) => write(() => renameSync(ownCopy(name, bytes), path));
 
-function write(action: () => void) {
+function write<T>(action: () => T): T {
   try {
-    action();
+    return action();
   } catch (error: any) {
     if (!["EPERM", "EACCES", "EROFS"].includes(error.code)) throw error;
     throw new Error("vindu could not write to ~/vindu-scripts or ~/.vindu. If your AI program blocks the home folder, let it ask for permission to run this one command.");
@@ -408,13 +447,12 @@ function write(action: () => void) {
 /** `isLeak`: it printed a stored key */
 type Tried = { problem: string; isLeak?: boolean; pushes?: undefined; everyMin?: undefined } | { problem?: undefined; isLeak?: undefined; pushes: Awaited<ReturnType<typeof preview>>["pushes"]; everyMin: number };
 
-/** Runs the script as the service would, but with nothing more than HOME, PATH and the keys that it names. Nothing of it goes out when one part is wrong. */
+/** Runs the script as the service would, with nothing more than HOME, PATH and the keys that it names. Nothing of it goes out when one part is wrong. */
 async function tryOnce(state: State, name: string, path: string): Promise<Tried> {
   let errors = "";
   const secrets = state.secrets();
   const strict: RunProgram = async (command, limits) => {
-    const nothingElse = Object.fromEntries(Object.keys(process.env).map((name) => [name, undefined]));
-    const output = await runProgram(command, { ...limits, hide: hideKeys(state, secrets).hideInErrors, env: { ...nothingElse, ...limits?.env, HOME: homedir(), PATH } });
+    const output = await runProgram(command, { ...limits, hide: hideKeys(state, secrets).hideInErrors, env: { ...chatEnv(homedir()), ...limits?.env } });
     errors = output.err.trim();
     return output;
   };

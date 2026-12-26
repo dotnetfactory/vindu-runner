@@ -1,12 +1,12 @@
 // "vindu guide", "vindu keys", "vindu draft" and "vindu finish" as an AI program starts them: with pipes in place of a terminal,
 // and in a terminal, which some use. No real AI program is started.
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FAKE, FakeServer } from "../../scripts/fake-server";
 import { GUIDE } from "../../src/guide";
 import type { KnownKey, MakeScript } from "../../src/protocol";
-import { State } from "../../src/state";
+import { accountOf, State } from "../../src/state";
 import { lockHeld, newHome } from "../core/helpers";
 
 setDefaultTimeout(60_000);
@@ -27,6 +27,8 @@ const NOT_THIS = "The script on this machine is not the one that was added. Run 
 const IN_USE = "You have a script with this name. Choose another name.";
 
 const hashOf = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+/** Where the script of a draft waits */
+const copyOf = (script: string) => `new-${hashOf(script)}`;
 const now = () => Math.floor(Date.now() / 1000);
 const data = (value = 12, more: object = {}) => ({ definitions: [{ key: "count", type: "series", unit: "count", intervalSec: 7200 }, { key: "by_day", type: "latest", intervalSec: 1800 }], points: [{ key: "count", ts: now(), value }], snapshots: [{ key: "by_day", ts: now(), doc: { days: [{ date: "2026-12-24", count: value }] } }], ...more });
 const printing = (value: unknown) => `#!/bin/sh\ncat <<'END'\n${JSON.stringify(value)}\nEND\n`;
@@ -317,8 +319,8 @@ describe("draft with a script", () => {
       },
     }]);
     expect(JSON.stringify(m.drafts())).not.toMatch(/a comment|vindu-scripts/);
-    expect([m.read("new"), readdirSync(join(m.home, "vindu-scripts/orders")), m.pushes(), m.scripts()]).toEqual([script, [".vindu", "new"], [], undefined]);
-    expect([statSync(join(m.home, "vindu-scripts/orders")).mode & 0o777, statSync(m.inFolder("new")).mode & 0o777]).toEqual([0o700, 0o700]);
+    expect([m.read(copyOf(script)), readdirSync(join(m.home, "vindu-scripts/orders")), m.pushes(), m.scripts()]).toEqual([script, [".vindu", copyOf(script)], [], undefined]);
+    expect([statSync(join(m.home, "vindu-scripts/orders")).mode & 0o777, statSync(m.inFolder(copyOf(script))).mode & 0o777]).toEqual([0o700, 0o700]);
   });
 
   test("the script gets nothing but HOME and PATH, the home folder and no input", async () => {
@@ -400,19 +402,20 @@ describe("draft with a script", () => {
 
   test("a link in the place of the copy is not followed", async () => {
     const m = machine();
-    m.files(printing(data()));
+    const script = printing(data());
+    m.files(script);
     writeFileSync(join(m.home, "precious"), "keep");
     await m.draft();
-    for (const file of ["lost", "new"]) {
+    for (const file of ["lost", "new", copyOf(script)]) {
       rmSync(m.inFolder(file), { force: true });
       symlinkSync(join(m.home, "precious"), m.inFolder(file));
     }
     expect((await m.draft()).code).toBe(0);
-    expect([readFileSync(join(m.home, "precious"), "utf8"), m.read("new")]).toEqual(["keep", readFileSync(join(m.home, "widget/script"), "utf8")]);
+    expect([readFileSync(join(m.home, "precious"), "utf8"), m.read(copyOf(script))]).toEqual(["keep", script]);
   });
 
-  // Before, both wrote to one file, and the first draft kept the script of the second
-  test("two drafts with one name at the same time: the script that is kept is the one that was sent", async () => {
+  // Before, both wrote to one file, and only the last one could be started
+  test("two drafts with one name at the same time: each one can be added, and the one that vindu got last is the newest", async () => {
     const m = machine();
     const scripts = [1, 2].map((value) => `#!/bin/sh\ntouch "$HOME/runs${value}"\nwhile [ ! -e "$HOME/go${value}" ]; do sleep 0.05; done\n${printing(data(value)).slice(10)}`);
     const start = async (value: number) => {
@@ -422,12 +425,19 @@ describe("draft with a script", () => {
       return child;
     };
     const [first, second] = [await start(1), await start(2)];
-    for (const [child, value] of [[first, 1], [second, 2]] as const) {
+    for (const [child, value] of [[second, 2], [first, 1]] as const) {
       writeFileSync(join(m.home, `go${value}`), "");
       expect(await child.exited).toBe(0);
-      expect([m.read("new"), m.drafts().at(-1)?.script?.hash, m.drafts().at(-1)?.data?.points?.[0]?.value]).toEqual([scripts[value - 1], hashOf(scripts[value - 1]), value]);
+      expect([m.read(copyOf(scripts[value - 1])), m.drafts().at(-1)?.script?.hash, m.drafts().at(-1)?.data?.points?.[0]?.value]).toEqual([scripts[value - 1], hashOf(scripts[value - 1]), value]);
     }
-    expect(readdirSync(join(m.home, "vindu-scripts/orders")).sort()).toEqual([".vindu", "new"]);
+    expect(readdirSync(join(m.home, "vindu-scripts/orders")).sort()).toEqual([".vindu", ...scripts.map(copyOf).sort()]);
+    expect(m.state.waitingScripts()[0].hashes).toEqual([scripts[1], scripts[0]].map(hashOf));
+    // The page had shown the first one before the second came
+    m.add({ name: "orders", hash: hashOf(scripts[1]), everyMin: 30 });
+    expect((await m.vindu("finish", CODE, "--added")).code).toBe(0);
+    m.add({ name: "orders", hash: hashOf(scripts[0]), everyMin: 30 });
+    expect((await m.vindu("finish", CODE, "--added")).code).toBe(0);
+    expect(m.read("script")).toBe(scripts[0]);
   });
 
   test("another pairing while the script runs: nothing goes to that board", async () => {
@@ -438,7 +448,7 @@ describe("draft with a script", () => {
     m.pair("device-2");
     writeFileSync(join(m.home, "go"), "");
     expect([await child.exited, await new Response(child.stdout).text()]).toEqual([1, expect.stringContaining("This machine was connected to a board again in the meantime. No draft was sent.\n")]);
-    expect([m.drafts(), existsSync(m.inFolder("new"))]).toEqual([[], false]);
+    expect([m.drafts(), readdirSync(m.inFolder("")).filter((file) => file.startsWith("new"))]).toEqual([[], []]);
   });
 
   test("a home folder that may not be written: says that the AI program may block it, and the script did not run", async () => {
@@ -507,7 +517,7 @@ test("after Add to board the service starts the script by itself, and before tha
   for (const end = Date.now() + 20_000; m.state.waitingScripts().length && Date.now() < end; ) await Bun.sleep(100);
   expect(m.scripts()).toEqual([{ name: "orders", path: m.inFolder("script"), everyMin: 30 }]);
   expect(m.pushes()[0].points[0].value).toBe(7);
-  expect(m.server.to("/runner/make").at(-1)!.body).toEqual({ code: "K7QM42XD", connected: hashOf(m.read("script")) });
+  expect(m.server.to("/runner/make").at(-1)!.body).toEqual({ code: "K7QM42XD", connected: hashOf(m.read("script")), brief: true });
 });
 
 test("a code of another form is no code: it would be the name of a file", async () => {
@@ -570,6 +580,98 @@ describe("his yes to an earlier draft does not start the same script again after
     expect((await m.draft()).out).toContain("vindu starts the script by itself");
     expect(m.state.waitingScripts()).toHaveLength(1);
   });
+});
+
+describe("he turns his scripts off while a draft is tried: it does not start by itself after Add to board", () => {
+  /** Its first run waits, the next ones do not */
+  const held = () => `#!/bin/sh\nif mkdir "$HOME/runs" 2>/dev/null; then while [ ! -e "$HOME/go" ]; do sleep 0.05; done; fi\n${printing(data()).slice(10)}`;
+  async function trying(m: ReturnType<typeof machine>) {
+    const child = m.start(["draft", CODE, "./widget"]);
+    while (!existsSync(join(m.home, "runs"))) await Bun.sleep(20);
+    return async () => {
+      writeFileSync(join(m.home, "go"), "");
+      return { code: await child.exited, out: await new Response(child.stdout).text() };
+    };
+  }
+
+  for (const how of ["off", "remove"]) test(`source ${how}, the first script of this machine`, async () => {
+    const m = machine();
+    m.files(held());
+    const end = await trying(m);
+    await m.vindu("source", how, "script");
+    const { code, out } = await end();
+    expect([code, out]).toEqual([0, expect.stringContaining("He turned this script off, so vindu does not start it by itself.")]);
+    m.add();
+    expect((await m.vindu("finish", CODE, "--added")).code).toBe(1);
+    expect([m.state.waitingScripts(), m.scripts(), m.pushes()]).toEqual([[], undefined, []]);
+  });
+
+  test("also when the server refuses this one, and he had added another draft with the same script", async () => {
+    const m = machine();
+    m.files(held());
+    const end = await trying(m);
+    expect((await m.draft()).code).toBe(0);
+    m.add();
+    await m.vindu("source", "off", "script");
+    m.server.reply("/runner/make/draft", 422, { error: "x", code: "bad_draft", problems: ["h: Too big."] });
+    expect((await end()).code).toBe(1);
+    expect(m.state.waitingScripts()).toEqual([]);
+  });
+
+  test("while the first question of the draft waits for its answer", async () => {
+    const m = machine();
+    m.files(printing(data()));
+    await m.draft();
+    // He adds that draft and turns his scripts off. The answer on its way knows of neither
+    m.server.onRequest = ({ path }) => path === "/runner/make" && m.state.forgetAllWaiting();
+    expect((await m.draft()).out).toContain("He turned this script off, so vindu does not start it by itself.");
+    expect(m.state.waitingScripts()).toEqual([]);
+  });
+
+  test("while the draft is on its way to vindu", async () => {
+    const m = machine();
+    m.files(printing(data()));
+    m.server.onRequest = ({ path }) => {
+      if (path !== "/runner/make/draft") return;
+      m.state.forgetAllWaiting();
+      rmSync(m.inFolder(copyOf(printing(data()))), { force: true });
+    };
+    expect((await m.draft()).out).toContain("He turned this script off, so vindu does not start it by itself.");
+    expect(m.state.waitingScripts()).toEqual([]);
+    // "source remove script" takes the copy too, but he adds this draft after that
+    m.add();
+    expect((await m.finish()).code).toBe(0);
+  });
+});
+
+test("of two drafts on their way to vindu, the one that is answered last is the newest", async () => {
+  const m = machine();
+  m.files(printing(data()));
+  const other = { code: "K7QM42XD", hash: "b".repeat(64), account: accountOf(m.state.config())!, at: now() };
+  m.server.onRequest = ({ path }) => path === "/runner/make/draft" && m.state.addWaiting(other);
+  await m.draft();
+  expect(m.state.waitingScripts()[0].hashes).toEqual([other.hash, m.drafts()[0].script.hash]);
+});
+
+test("a file of the widget that is a link is not sent", async () => {
+  const m = machine();
+  m.files(printing(data()));
+  writeFileSync(join(m.home, "private"), "made up");
+  for (const file of ["code.js", "script"]) {
+    rmSync(join(m.home, "widget", file));
+    symlinkSync(join(m.home, "private"), join(m.home, "widget", file));
+  }
+  expect(await m.draft()).toEqual({ code: 1, out: "The draft was not saved. This is wrong:\n- code.js is a link. Put the file itself in this folder.\n- script is a link. Put the file itself in this folder.\nRepair it and run the same command again.\n" });
+  expect(m.drafts()).toEqual([]);
+});
+
+test("a key with a space that a tool of the script breaks over two lines is not in the error that the AI reads", async () => {
+  const m = machine();
+  m.state.writeSecrets({ SHOP_KEY: "abcd efgh ijkl mnop" });
+  m.files('#!/bin/sh\n# vindu secrets: SHOP_KEY\necho "refused for $SHOP_KEY today" | fold -s -w 24 >&2\nexit 1\n');
+  const { out } = await m.draft();
+  expect(out).toContain("Its error output: refused for [SHOP_KEY] today");
+  expect(out).not.toMatch(/abcd|mnop/);
 });
 
 test("finish waits for another vindu that writes the settings, and what that one changed stays", async () => {
@@ -708,7 +810,7 @@ describe("finish", () => {
     expect(config.sources.script).toEqual({ on: true, onSeq: expect.any(Number), content: false, options: { scripts: [m.own, { name: "orders", path: m.inFolder("script"), everyMin: 30 }] } });
     // A higher one would turn on again what he deleted on the board, and this machine may not know of that yet
     expect(config.sources.script.onSeq).toBe(7);
-    expect([m.read("script"), existsSync(m.inFolder("new")), existsSync(m.inFolder("before"))]).toEqual([script, false, false]);
+    expect([m.read("script"), existsSync(m.inFolder(copyOf(script))), existsSync(m.inFolder("before"))]).toEqual([script, false, false]);
     expect(m.pushes()).toEqual([{ ...m.drafts()[0].data, points: [expect.objectContaining({ value: 12 })], snapshots: [expect.objectContaining({ key: "script.orders.by_day" })], sources: { script: config.sources.script.onSeq } }]);
     const tells = () => m.server.to("/runner/make").map(({ body }) => body.connected).filter(Boolean);
     expect(tells()).toEqual([hashOf(script)]);
@@ -724,10 +826,16 @@ describe("finish", () => {
     m.files(printing(data()));
     await m.draft();
     expect(await m.finish()).toEqual({ code: 1, out: `${NOT_ADDED}\n` });
-    m.add();
-    await m.draft();
-    expect(await m.finish()).toEqual({ code: 1, out: `${NOT_ADDED}\n` });
     expect([m.scripts(), m.pushes()]).toEqual([undefined, []]);
+    const added = m.read("../../widget/script");
+    m.add();
+    m.files(printing(data(2)));
+    await m.draft();
+    // The script of the widget on the board does not wait for the newer draft
+    expect(await m.finish()).toEqual({ code: 0, out: `The script orders is connected. It is the one of the widget that is on the board. ${NOT_ADDED}\n` });
+    expect([m.read("script"), m.pushes().length]).toEqual([added, 1]);
+    expect(await m.finish()).toEqual({ code: 1, out: `${NOT_ADDED}\n` });
+    expect(await m.vindu("finish", CODE, "--added")).toEqual({ code: 0, out: "The script orders is connected already.\n" });
     m.server.make = { ...m.server.make!, waiting: undefined, added: { w: 6, h: 3 } };
     expect(await m.finish()).toEqual({ code: 0, out: "Nothing is left to do.\n" });
   });
@@ -737,7 +845,7 @@ describe("finish", () => {
     const script = `#!/bin/sh\necho '#!/bin/sh' > "$0"\n${printing(data()).slice(10)}`;
     m.files(script);
     expect((await m.draft()).code).toBe(0);
-    expect(m.read("new")).toBe(script);
+    expect(m.read(copyOf(script))).toBe(script);
     m.add();
     expect(await m.finish()).toEqual({ code: 0, out: "The script orders is connected.\n" });
     expect(m.read("script")).toBe(script);
@@ -768,7 +876,7 @@ describe("finish", () => {
     m.files(two);
     expect((await m.vindu("draft", "AAAA-2222", "widget")).out).toContain(IN_USE);
     // Its copy is there, and it was added on the board
-    writeFileSync(m.inFolder("new"), two, { mode: 0o700 });
+    writeFileSync(m.inFolder(copyOf(two)), two, { mode: 0o700 });
     m.server.make.added = { w: 6, h: 3, script: { name: "orders", hash: hashOf(two), everyMin: 30 } };
     expect(await m.vindu("finish", "AAAA-2222")).toEqual({ code: 1, out: `${IN_USE}\nNothing was changed.\n` });
     expect([m.read("script"), m.pushes()]).toEqual([one, [expect.anything()]]);
@@ -790,12 +898,13 @@ describe("finish", () => {
     m.files(script);
     await m.draft();
     m.add();
-    writeFileSync(m.inFolder("new"), printing(data(13)));
+    const copy = m.inFolder(copyOf(script));
+    writeFileSync(copy, printing(data(13)));
     expect(await m.finish()).toEqual({ code: 1, out: `${NOT_THIS}\n` });
-    rmSync(m.inFolder("new"));
-    symlinkSync(join(m.home, "widget/script"), m.inFolder("new"));
+    rmSync(copy);
+    symlinkSync(join(m.home, "widget/script"), copy);
     expect(await m.finish()).toEqual({ code: 1, out: `${NOT_THIS}\n` });
-    rmSync(m.inFolder("new"));
+    rmSync(copy);
     expect(await m.finish()).toEqual({ code: 1, out: `${NOT_THIS}\n` });
     expect([m.scripts(), m.pushes(), existsSync(m.inFolder("script"))]).toEqual([undefined, [], false]);
   });
@@ -808,7 +917,7 @@ describe("finish", () => {
     await m.vindu("source", "off", "script");
     const before = m.state.config();
     expect(await m.finish()).toEqual({ code: 1, out: "The scripts of this machine are off: backup. This would turn them on again. Ask the customer to look at `vindu status` first.\nNothing was changed.\n" });
-    expect([m.state.config(), existsSync(m.inFolder("new")), existsSync(m.inFolder("script")), m.pushes()]).toEqual([before, true, false, []]);
+    expect([m.state.config(), existsSync(m.inFolder(copyOf(m.read("../../widget/script")))), existsSync(m.inFolder("script")), m.pushes()]).toEqual([before, true, false, []]);
   });
 
   test("he turned it off after it was connected: a second finish does not turn it on again", async () => {
@@ -821,6 +930,43 @@ describe("finish", () => {
     const before = m.state.config();
     expect(await m.finish()).toEqual({ code: 1, out: expect.stringContaining("but the customer turned his scripts off") });
     expect([m.state.config(), m.pushes().length]).toEqual([before, 1]);
+  });
+
+  for (const next of ["no draft", "the same script again", "another widget with the same script", "a changed script"]) test(`he removed the scripts after it was connected: finish does not turn the old one on again, with ${next} after it`, async () => {
+    const m = machine();
+    m.files(printing(data(1)));
+    await m.draft();
+    m.add();
+    await m.finish();
+    if (next.startsWith("another widget")) {
+      await m.draft();
+      m.add(); // its script is on already, so finish has nothing to do with this copy
+    }
+    await m.vindu("source", "remove", "script");
+    const before = m.state.config();
+    if (next === "a changed script") m.files(printing(data(2)));
+    const isWaiting = next === "a changed script" || next === "the same script again";
+    if (isWaiting) expect((await m.draft()).code).toBe(0);
+    expect(await m.finish()).toEqual({ code: 1, out: `${isWaiting ? NOT_ADDED : NOT_THIS}\n` });
+    expect([m.state.config(), m.pushes().length]).toEqual([before, 1]);
+    if (!isWaiting) return;
+    // To press the button again is a new yes
+    m.add();
+    expect((await m.finish()).out).toBe("The script orders is connected.\n");
+  });
+
+  for (const how of ["off", "remove"]) test(`source ${how} before the service started the one that he added: finish does not connect it`, async () => {
+    const m = machine();
+    const script = printing(data());
+    m.files(script);
+    await m.draft();
+    const own = [join(m.home, "vindu-scripts/mine"), copyOf(script)] as const; // a folder that vindu did not make
+    mkdirSync(own[0]);
+    writeFileSync(join(...own), "mine");
+    m.add();
+    expect((await m.vindu("source", how, "script")).code).toBe(0);
+    expect(await m.finish()).toEqual({ code: 1, out: `${NOT_THIS}\n` });
+    expect([m.scripts(), m.pushes(), readFileSync(join(...own), "utf8")]).toEqual([undefined, [], "mine"]);
   });
 
   test("he turned off the only script: neither the next draft nor finish turns it on again", async () => {
@@ -896,6 +1042,48 @@ describe("finish", () => {
     }
   });
 
+  test("the machine stopped before the settings were written: a second finish connects the script", async () => {
+    for (const isLeft of [true, false]) {
+      const m = machine();
+      const script = printing(data());
+      m.files(script);
+      await m.draft();
+      m.add();
+      // What finish does first. 0.1.4 had taken the copy away by then
+      writeFileSync(m.inFolder("code"), "K7QM42XD");
+      writeFileSync(m.inFolder("script"), script, { mode: 0o700 });
+      if (!isLeft) rmSync(m.inFolder(copyOf(script)));
+      expect(await m.vindu("finish", CODE, "--added")).toEqual({ code: 0, out: "The script orders is connected.\n" });
+      expect([m.scripts(), readdirSync(m.inFolder("")).sort()]).toEqual([[{ name: "orders", path: m.inFolder("script"), everyMin: 30 }], [".vindu", "code", "script"]]);
+    }
+  });
+
+  test("a draft of 0.1.4 that waits during the update is started after it", async () => {
+    for (const file of ["new", "lost"]) {
+      const m = machine();
+      const script = printing(data());
+      m.files(script);
+      await m.draft();
+      renameSync(m.inFolder(copyOf(script)), m.inFolder(file));
+      m.add();
+      expect((await m.vindu("finish", CODE, "--added")).code).toBe(0);
+      expect([m.read("script"), existsSync(m.inFolder(file))]).toEqual([script, false]);
+    }
+  });
+
+  test("the copy of a draft goes when no code can ask for it any more", async () => {
+    const m = machine();
+    const [old, young, last] = [1, 2, 3].map((value) => printing(data(value)));
+    for (const [script, hours] of [[old, 49], [young, 47]] as const) {
+      m.files(script);
+      await m.draft();
+      utimesSync(m.inFolder(copyOf(script)), now() - hours * 3600, now() - hours * 3600);
+    }
+    m.files(last);
+    await m.draft();
+    expect(readdirSync(m.inFolder("")).sort()).toEqual([".vindu", copyOf(young), copyOf(last)].sort());
+  });
+
   test("the same script with another interval: finish takes it over", async () => {
     const m = machine();
     const wanted = (sec: number) => writeFileSync(join(m.home, "out.json"), JSON.stringify(data(1, { definitions: [{ key: "count", type: "series", unit: "count", intervalSec: sec }], snapshots: [] })));
@@ -911,19 +1099,21 @@ describe("finish", () => {
 
   test("another script that was connected at its place meanwhile is not written over", async () => {
     const m = machine();
-    m.files(printing(data()));
+    const script = printing(data());
+    m.files(script);
     await m.draft();
     m.add();
     const other = { script: { on: true, onSeq: 7, content: false, options: { scripts: [{ name: "other", path: m.inFolder("script"), everyMin: 5 }] } } };
     m.pair(FAKE.deviceId, other);
     expect((await m.finish()).out).toContain('Your script "other" runs from the file');
-    expect([m.state.config().sources, existsSync(m.inFolder("new")), m.pushes()]).toEqual([other, true, []]);
+    expect([m.state.config().sources, existsSync(m.inFolder(copyOf(script))), m.pushes()]).toEqual([other, true, []]);
   });
 
   test("another draft was added, or the widget removed, while the script runs: nothing is changed", async () => {
     for (const script of [{ name: "orders", hash: "a".repeat(64), everyMin: 30 }, undefined]) {
       const m = machine();
-      m.files(printing(data()));
+      const file = printing(data());
+      m.files(file);
       await m.draft();
       m.add();
       let looks = 0;
@@ -931,7 +1121,7 @@ describe("finish", () => {
         if (path === "/runner/make" && ++looks === 2) m.server.make = { ...m.server.make!, added: script && { w: 6, h: 3, script } };
       };
       expect(await m.finish()).toEqual({ code: 1, out: "Another draft was added in the meantime. Nothing was changed. Run the same command again.\n" });
-      expect([m.scripts(), m.pushes(), existsSync(m.inFolder("new"))]).toEqual([undefined, [], true]);
+      expect([m.scripts(), m.pushes(), existsSync(m.inFolder(copyOf(file)))]).toEqual([undefined, [], true]);
     }
   });
 
@@ -948,12 +1138,13 @@ describe("finish", () => {
 
   test("another pairing while it asks: nothing is changed, and nothing goes to that board", async () => {
     const m = machine();
-    m.files(printing(data()));
+    const script = printing(data());
+    m.files(script);
     await m.draft();
     m.add();
     m.server.onRequest = () => m.pair("device-2");
     expect(await m.finish()).toEqual({ code: 1, out: "This machine was connected to a board again in the meantime. Nothing was changed.\n" });
-    expect([m.scripts(), m.pushes(), existsSync(m.inFolder("new"))]).toEqual([undefined, [], true]);
+    expect([m.scripts(), m.pushes(), existsSync(m.inFolder(copyOf(script)))]).toEqual([undefined, [], true]);
   });
 
   test("the script fails now, or the board takes no numbers: it stays connected, the board hears of it, and he hears why", async () => {

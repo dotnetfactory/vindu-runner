@@ -98,6 +98,47 @@ describe("pair", () => {
     expect((await pair()).out).toContain("That code has expired");
   });
 
+  // Before, both said "Connected", and the machine could be left with a token that the board had taken back
+  test("the newest one counts: an older one ends by itself, also when nobody sees it any more", async () => {
+    const { pair, server, home, state } = setup();
+    const confirmed = server.pairing;
+    server.pairing = [{ status: "pending" }];
+    const first = pair();
+    await until("the first question", () => server.to("/pair/status").length > 0);
+    const second = pair();
+    expect(await first).toEqual({ code: 1, out: expect.stringContaining("`vindu pair` was typed again on this machine, so this code counts no more. Type the one that it shows there.\n") });
+    expect(state.tokens()).toBeUndefined();
+    server.pairing = confirmed;
+    expect((await second).code).toBe(0);
+    expect(modes(home)).toEqual([". 700", "config.json 600", "tokens.json 600"]);
+  });
+
+  test("a late answer to an older one does not stop the newer one", async () => {
+    const { pair, server, state } = setup();
+    let second: ReturnType<typeof pair> | undefined;
+    server.onRequest = async ({ path }) => {
+      if (path !== "/pair" || second) return;
+      second = pair();
+      await until("the code of the second one", () => server.to("/pair").length > 1);
+    };
+    expect((await pair()).out).toContain("`vindu pair` was typed again on this machine");
+    expect((await second!).code).toBe(0);
+    expect(state.tokens()).toBeDefined();
+  });
+
+  test("vindu uninstall ends one that waits for its yes, and no token is written after it", async () => {
+    const { server, vindu, state } = setup();
+    server.pairing.unshift({ status: "pending" });
+    const pairing = (address: string) => vindu(["pair", "--server", address]);
+    const listener = server.listen();
+    cleanUp.push(() => listener.stop(true));
+    const waiting = pairing(listener.url.origin);
+    await until("the first question", () => server.to("/pair/status").length > 0);
+    expect((await vindu(["uninstall"], "y\n")).out).toContain("Settings, tokens and keys are deleted.");
+    expect(await waiting).toEqual({ code: 1, out: expect.stringContaining("vindu was removed from this machine or another `vindu pair` ended in the meantime, so this code counts no more.") });
+    expect([existsSync(state.dir), server.to("/pair/status").length]).toEqual([false, 1]);
+  });
+
   test("only https, or http on this machine", async () => {
     const { vindu } = setup();
     for (const bad of ["http://www.vindu.day", "http://192.168.1.4:3000", "http://localhost.example.com", "ftp://localhost", "nonsense", "https://a:b@example.com", "https://example.com/path"]) {
@@ -325,6 +366,21 @@ describe("settings", () => {
     await vindu(["source", "remove", "stripe"]);
     check("source remove");
   });
+});
+
+test("source on names the key that is missing and the command to store it, and says nothing once it is there", async () => {
+  const { vindu, paired } = setup();
+  paired();
+  const { code, out } = await vindu(["source", "on", "stripe"]);
+  expect([code, out]).toEqual([0, "stripe is on. It has no STRIPE_KEY on this machine yet. To store it, type: vindu secret set STRIPE_KEY\n"]);
+  await vindu(["secret", "set", "STRIPE_KEY"], "made-up");
+  expect((await vindu(["source", "on", "stripe"])).out).toBe("stripe is on.\n");
+  expect((await vindu(["source", "on", "machine"])).out).toBe("machine is on.\n");
+});
+
+test("source on analytics: its key is a file, so the command names one", async () => {
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../src/cli.ts"), "source", "on", "analytics", "--property", "123456789"], { env: env(newHome()), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  expect(await child.stdout.text()).toEndWith("To store it, type: vindu secret set ANALYTICS_KEY < key.json\n");
 });
 
 describe("secret set", () => {
@@ -651,6 +707,22 @@ describe("the keys of own scripts", () => {
     const { code, out } = await real("source", "remove", "script");
     expect([code, out]).toEqual([0, "SHOP_KEY is deleted from this machine.\nSTRIPE_KEY stays on this machine, because stripe uses it too.\nStill stored on this machine: OLD_KEY. To delete one: vindu secret remove <NAME>\nscript is off.\n"]);
     expect(Object.keys(state.secrets())).toEqual(["STRIPE_KEY", "OLD_KEY"]);
+  });
+
+  test("source remove that stops half way deletes the key first, so that nothing is left when it is typed again", async () => {
+    if (process.platform !== "darwin") return; // chflags
+    const { state, real, turnOn } = withScript("SHOP_KEY");
+    await turnOn();
+    const settings = join(state.dir, "config.json");
+    Bun.spawnSync(["chflags", "uchg", settings]); // it cannot be written
+    try {
+      expect((await real("source", "remove", "script")).code).toBe(1);
+    } finally {
+      Bun.spawnSync(["chflags", "nouchg", settings]);
+    }
+    expect([Object.keys(state.secrets()), state.config().sources.script.on]).toEqual([["STRIPE_KEY", "OLD_KEY"], true]);
+    expect((await real("source", "remove", "script")).code).toBe(0);
+    expect(state.config().sources.script.on).toBe(false);
   });
 
   test("when the file is gone, the key stays, and it says so. One command deletes one key", async () => {

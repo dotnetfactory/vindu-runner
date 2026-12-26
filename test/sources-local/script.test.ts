@@ -274,6 +274,40 @@ test("a key with spaces that stands on two lines is not put together again in th
   expect(logged).toEqual(["script bad: refused for [SHOP_KEY] today"]);
 });
 
+test("a key that a tool broke over two lines is found, wherever it was broken", () => {
+  const { state } = stored({ SHOP_KEY: "abcd efgh ijkl mnop", LONG_KEY: "made-up-0123456789", FILE: "-----BEGIN-----\nmade+up+0123\n-----END-----" });
+  const { hide, hideInErrors, leaked } = hideKeys(state);
+  for (const [text, shown] of [
+    ["refused for abcd efgh\nijkl mnop today", "refused for [SHOP_KEY] today"],
+    ["refused for abcd efgh \n    ijkl mnop\ntoday", "refused for [SHOP_KEY]\ntoday"],
+    ["refused for abcdefghijklmnop", "refused for [SHOP_KEY]"],
+    ["key made-up-\n0123456789.", "key [LONG_KEY]."],
+    ["-----BEGIN-----\r\nmade+up+0123\r\n-----END----- x", "[FILE] x"],
+    ["two  words\n stay as they are", "two  words\n stay as they are"],
+  ]) expect([hide(text), hideInErrors(text)]).toEqual([shown, shown]);
+  // Cut in the middle, and broken there too
+  expect(hideInErrors("gh\n ijkl mnop was refused, made-up\n-01")).toBe("[SHOP_KEY] was refused, [LONG_KEY]");
+  expect([...leaked].sort()).toEqual(["FILE", "LONG_KEY", "SHOP_KEY"]);
+});
+
+test("a script of a chat gets no more in its later runs than in its trial, and one that was connected by hand what the service has", async () => {
+  const { home, file, on } = machine();
+  mkdirSync(join(home, "vindu-scripts/orders"), { recursive: true });
+  const own = file("own.sh", `/usr/bin/env > "$HOME/own"\n${print(body())}`);
+  const chat = join(home, "vindu-scripts/orders/script");
+  writeFileSync(chat, `#!/bin/sh\n# vindu secrets: SHOP_KEY\n/usr/bin/env > "$HOME/chat"\n${print(body())}`, { mode: 0o755 });
+  process.env.OF_THE_SERVICE = "made-up";
+  try {
+    const { problem } = await on([{ name: "own", path: own }, { name: "orders", path: chat }])(NOON, { secrets: { SHOP_KEY: "made up" } });
+    expect(problem).toBeUndefined();
+  } finally {
+    delete process.env.OF_THE_SERVICE;
+  }
+  const names = (file: string) => readFileSync(join(home, file), "utf8").trim().split("\n").filter((line) => !/^(PWD|SHLVL|_|OLDPWD|__CF_USER_TEXT_ENCODING)=/.test(line)).sort();
+  expect(names("chat")).toEqual([`HOME=${home}`, "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "SHOP_KEY=made up"]);
+  expect(names("own")).toContain("OF_THE_SERVICE=made-up");
+});
+
 test("a key inside a JSON file is found as the file writes it", () => {
   const { state } = stored({ SHOP_FILE: String.raw`{"client_id":"a\u003d","private_key":"-----BEGIN-----\nmade\/up0123\u003d\u003d\n-----END-----\n"}`, SHOP_KEY: "made-up" });
   const line = String.raw`"private_key":"-----BEGIN-----\nmade\/up0123\u003d\u003d\n-----END-----\n"`;

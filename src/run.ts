@@ -3,7 +3,7 @@ import { runAction } from "./actions";
 import { Client, explain, isOk, Waits, type Answer, type Fetch } from "./client";
 import { collectorSource } from "./collectors";
 import { readItems, type LocalItem } from "./items";
-import { LIMITS, RUNNER_VERSION, sourceOf, type Command, type PushResponse, type SourceState } from "./protocol";
+import { LIMITS, RUNNER_VERSION, sourceOf, type Command, type MakeRequest, type PushResponse, type SourceState } from "./protocol";
 import { fits, Queue, type Batch } from "./queue";
 import type { Sandbox } from "./sandbox";
 import { repeat, type Clock } from "./schedule";
@@ -21,7 +21,7 @@ const NEXT_MS = 1_000;
 const ADDED_MS = 5_000;
 const ADDED_LATER_SEC = 30;
 /** The day of a code, and one more after "Add to board" */
-const CHAT_SEC = 2 * 24 * 60 * 60;
+export const CHAT_SEC = 2 * 24 * 60 * 60;
 const FINISH_TRIES = 3;
 const FINISH_SEC = 180;
 /** So many calls in a row ended early by the server mean that another runner uses the same token. */
@@ -250,10 +250,13 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
    * hash of the added one: the server cannot name another. "vindu finish" does the work, because only a command writes the settings.
    */
   async function startAdded() {
-    /** By the code: when the board was asked last, and how often the script `hash` failed to start */
-    const tried = new Map<string, { at: number; hash?: string; tries: number }>();
+    /** By the code: when the board was asked last, how often the script `hash` failed to start, and that it runs while a newer draft waits */
+    const tried = new Map<string, { at: number; hash?: string; tries: number; isOn?: boolean }>();
+    const waits = new Waits(random);
+    let wait = ADDED_MS;
     while (!over.signal.aborted) {
-      await clock.sleep(ADDED_MS, over.signal);
+      await clock.sleep(wait, over.signal);
+      wait = ADDED_MS;
       for (const waiting of quietly(() => state.waitingScripts()) ?? []) {
         if (over.signal.aborted) return;
         const { code, hashes } = waiting;
@@ -266,18 +269,26 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
         if (waiting.account !== account || since(waiting.at) > CHAT_SEC) { forget(); continue; }
         if ((last.tries || since(waiting.at) > 3600) && since(last.at) < ADDED_LATER_SEC) continue;
         tried.set(code, { ...last, at: seconds() });
-        const answer = await client.call("POST", "/runner/make", { token, body: { code }, signal: over.signal });
+        const answer = await client.call("POST", "/runner/make", { token, body: { code, brief: true } satisfies MakeRequest, signal: over.signal });
         // Stopped, over, or its widget is gone. A 404 without this code can come from a proxy
         if (answer.status === 404 && answer.body?.code === "not_found") forget();
+        else if (!isOk(answer)) {
+          wait = Math.max(ADDED_MS, waits.next(answer) * 1000);
+          break;
+        }
+        waits.reset();
         const hash = answer.body?.added?.script?.hash;
-        if (!isOk(answer) || answer.body?.waiting || !hashes.includes(hash)) continue;
+        const isWaiting = !!answer.body?.waiting;
+        if (!hashes.includes(hash) || (isWaiting && last.isOn && last.hash === hash)) continue;
         // It looks itself if the script still waits: he can turn his scripts off at any moment, also during that call
         const { code: exit, out, err } = await program([...self, "finish", code, "--added"], { limitSec: FINISH_SEC, signal: over.signal, isOurs: true });
         if (over.signal.aborted) return;
         const tries = last.hash === hash ? last.tries + 1 : 1;
-        tried.set(code, { at: seconds(), hash, tries });
+        // The newer draft can have the same script, and the board wants to hear of it again when that one is added
+        const isOn = exit === 0 && isWaiting;
+        tried.set(code, { at: seconds(), hash, tries: isOn ? 0 : tries, isOn });
         if (exit !== 0) log(`A script that was added is not started: ${hideKeys(state).hide((out + err).replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim()).slice(0, 500)}`);
-        if (exit === 0 || tries >= FINISH_TRIES) forget(hash);
+        if ((exit === 0 && !isWaiting) || tries >= FINISH_TRIES) forget(hash);
       }
     }
   }
