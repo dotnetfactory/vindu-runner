@@ -138,7 +138,7 @@ export class FakeServer {
   }
 
   private look({ code }: MakeRequest): Response {
-    if (this.make?.code !== code) return error(404, "not_found");
+    if (this.make?.code.replace("-", "") !== code.replace("-", "")) return error(404, "not_found");
     const { code: _, ...known } = this.make;
     return Response.json(known);
   }

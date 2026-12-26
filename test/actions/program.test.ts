@@ -54,4 +54,10 @@ describe("an action", () => {
     expect(out.endsWith("line 19999\n")).toBe(true);
     expect(out.length).toBeLessThan(200_000);
   });
+
+  test("the error output is kept from the start of a line, so that it never begins with half a key", async () => {
+    const lines = (end: string) => sh(`printf 'Bearer %01500d${end}' 0 >&2; printf 'x%01000d\\n' 0 >&2`, {});
+    for (const end of ["\\n", "\\r\\n"]) expect((await lines(end)).err).toBe(`x${"0".repeat(1000)}\n`);
+    expect((await sh("printf '%03000d' 0 >&2", {})).err).toBe("(one line of more than 2000 characters, left out)");
+  });
 });

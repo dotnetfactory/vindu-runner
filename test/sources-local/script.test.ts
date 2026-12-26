@@ -5,6 +5,7 @@ import { LIMITS } from "../../src/protocol";
 import type { Run } from "../../src/sources";
 import { runProgram } from "../../src/sources/program";
 import { script } from "../../src/sources/script";
+import { hideKeys, State } from "../../src/state";
 import { newHome } from "../core/helpers";
 import { NOON, runner } from "./helpers";
 
@@ -25,6 +26,11 @@ function machine({ limitSec = 5 } = {}) {
     return (now: number, more: Partial<Run> = {}) => collect(now, { log: (text) => void logged.push(text), ...more });
   };
   return { home, logged, source, file, on };
+}
+function stored(secrets: Record<string, string>) {
+  const state = new State(join(newHome(), ".vindu"));
+  state.writeSecrets(secrets);
+  return { state };
 }
 const print = (value: unknown) => `cat <<'END'\n${JSON.stringify(value)}\nEND`;
 /** An object with so many levels. */
@@ -195,4 +201,89 @@ test("a script that was removed or may not run any more", async () => {
   const path = file("a.sh", "echo '{}'");
   chmodSync(path, 0o644);
   for (const at of [path, join(home, "gone")]) expect((await on([{ name: "a", path: at }])(NOON)).problem?.message).toContain("could not be started");
+});
+
+test("a script gets the stored keys that it names at its top, and no other", async () => {
+  const { home, file, on } = machine();
+  const path = file("a.sh", `# vindu secrets: SHOP_KEY SHOP_2\n/usr/bin/env > "$HOME/env"\n${print(body())}`);
+  const collect = on([{ name: "shop", path }]);
+  expect((await collect(NOON, { secrets: { SHOP_KEY: "made up", SHOP_2: "2", OTHER: "no" } })).points).toHaveLength(1);
+  const env = readFileSync(join(home, "env"), "utf8");
+  expect([env.includes("\nSHOP_KEY=made up\n") || env.startsWith("SHOP_KEY=made up\n"), /^SHOP_2=2$/m.test(env), env.includes("OTHER")]).toEqual([true, true, false]);
+});
+
+test("a key that is not stored is named, and the script does not run", async () => {
+  const { home, file, on } = machine();
+  const path = file("a.sh", `# vindu secrets: SHOP_KEY, SHOP_2\ntouch "$HOME/ran"\n${print(body())}`);
+  const { problem, points } = await on([{ name: "shop", path }])(NOON, { secrets: { SHOP_KEY: "made up" } });
+  expect([problem!.message, points, existsSync(join(home, "ran"))]).toEqual(['The script "shop" needs a key. Type `vindu secret set SHOP_2`.', [], false]);
+});
+
+test("which keys a script names: only in a line of its own near the top", () => {
+  const { file, source } = machine();
+  const names = (text: string) => (source.secrets as (options: unknown) => string[])({ scripts: [{ name: "a", path: file("a.sh", text), everyMin: 1 }] });
+  expect(names("# vindu secrets: SHOP_KEY")).toEqual(["SHOP_KEY"]);
+  expect(names("// vindu secrets: A_1,B  C")).toEqual(["A_1", "B", "C"]);
+  for (const text of ["# vindu secrets: shop", "echo vindu secrets: A", "# vindu secrets: A; rm", `${"#\n".repeat(3000)}# vindu secrets: A`, ""]) expect(names(text)).toEqual([]);
+  expect((source.secrets as (options: unknown) => string[])(undefined)).toEqual([]);
+  expect((source.secrets as (options: unknown) => string[])({ scripts: [{ name: "a", path: "/nowhere/a.sh", everyMin: 1 }] })).toEqual([]);
+});
+
+test("a regular run that prints a stored key sends nothing of that script, and the log does not get it either", async () => {
+  const { logged, file, on } = machine();
+  const KEY = "made-up-0123456789";
+  const bad = file("bad.sh", `# vindu secrets: SHOP_KEY\necho "refused for $SHOP_KEY" >&2\necho "{\\"snapshots\\":[{\\"key\\":\\"a\\",\\"ts\\":${NOON},\\"doc\\":{\\"note\\":\\"x$SHOP_KEY\\"}}]}"`);
+  const { state } = stored({ SHOP_KEY: KEY });
+  const result = await on([{ name: "bad", path: bad }, { name: "good", path: file("good.sh", print(body())) }])(NOON, { secrets: { SHOP_KEY: KEY }, hideKeys: () => hideKeys(state) });
+  expect([result.points!.length, result.snapshots, result.problem!.message]).toEqual([1, [], 'The script "bad" printed the value of SHOP_KEY, which is stored on this machine, so nothing of it is sent.']);
+  expect(logged).toEqual(["script bad: refused for [SHOP_KEY]"]);
+});
+
+test("the log does not get a stored key of several lines", async () => {
+  const { logged, file, on } = machine();
+  const KEY = "-----BEGIN-----\nmade+up+0123\n-----END-----";
+  const bad = file("bad.sh", `# vindu secrets: SHOP_KEY\necho "refused for $SHOP_KEY" >&2\nexit 1`);
+  const { state } = stored({ SHOP_KEY: KEY });
+  await on([{ name: "bad", path: bad }])(NOON, { secrets: { SHOP_KEY: KEY }, hideKeys: () => hideKeys(state) });
+  expect(logged).toEqual(["script bad: refused for [SHOP_KEY]"]);
+  expect(hideKeys(state).hide(JSON.stringify({ error: "refused", key: KEY }))).toBe('{"error":"refused","key":"[SHOP_KEY]"}');
+});
+
+test("no part of a key is left in the log when a script prints it again and again, or is ended in the middle of it", async () => {
+  const LONG = Array.from({ length: 28 }, (_, i) => `made+up+${i}`.padEnd(64, "x")).join("\n");
+  for (const [KEY, body, ending] of [
+    [LONG, `for i in $(seq 200); do echo "$SHOP_KEY" >&2; done; echo "The shop refused it" >&2; exit 1`, "[SHOP_KEY] The shop refused it"],
+    // It begins and ends with the same characters, so its start alone looks like the end of one
+    [`-----BEGIN-----\n${LONG}\n-----END-----`, `echo "$SHOP_KEY refused" >&2; echo "----$SHOP_KEY" >&2`, "script bad: [SHOP_KEY] refused ----[SHOP_KEY]"],
+    [LONG, `printf 'refused for %s' "$(echo "$SHOP_KEY" | head -n 9)" >&2; sleep 30`, "script bad: refused for [SHOP_KEY]"],
+    ["made+up+0123456789", `printf 'https://example.com/?key=made%%2Bup%%2B01' >&2; sleep 30`, "script bad: https://example.com/?key=[SHOP_KEY]"],
+  ]) {
+    const { logged, file, on } = machine({ limitSec: 2 });
+    const { state } = stored({ SHOP_KEY: KEY });
+    await on([{ name: "bad", path: file("bad.sh", `# vindu secrets: SHOP_KEY\n${body}`) }])(NOON, { secrets: { SHOP_KEY: KEY }, hideKeys: () => hideKeys(state) });
+    expect(logged).toEqual([expect.stringMatching(/^(?!.*made)/)]);
+    expect(logged[0].endsWith(ending), logged[0].slice(-200)).toBe(true);
+  }
+});
+
+test("a key with spaces that stands on two lines is not put together again in the log", async () => {
+  const { logged, file, on } = machine();
+  const KEY = "abcd efgh ijkl mnop";
+  const { state } = stored({ SHOP_KEY: KEY });
+  await on([{ name: "bad", path: file("bad.sh", `# vindu secrets: SHOP_KEY\necho "refused for $SHOP_KEY today" | fold -s -w 24 >&2\nexit 1`) }])(NOON, { secrets: { SHOP_KEY: KEY }, hideKeys: () => hideKeys(state) });
+  expect(logged).toEqual(["script bad: refused for [SHOP_KEY] today"]);
+});
+
+test("a key inside a JSON file is found as the file writes it", () => {
+  const { state } = stored({ SHOP_FILE: String.raw`{"client_id":"a\u003d","private_key":"-----BEGIN-----\nmade\/up0123\u003d\u003d\n-----END-----\n"}`, SHOP_KEY: "made-up" });
+  const line = String.raw`"private_key":"-----BEGIN-----\nmade\/up0123\u003d\u003d\n-----END-----\n"`;
+  expect(hideKeys(state).hide(line)).toBe('"private_key":"[SHOP_FILE]"');
+});
+
+test("a stored key is found in a web address, without the space it was pasted with, and inside a JSON file", () => {
+  const file = { client_id: "made-up-id", client_secret: "made-up-secret", token_uri: "https://example.com/token", inner: { api_key: "made-up-inner" } };
+  const { state } = stored({ SHOP_KEY: "made+up/0123 4== ", SHOP_FILE: JSON.stringify(file) });
+  const { hide } = hideKeys(state);
+  for (const text of [encodeURIComponent("made+up/0123 4=="), new URLSearchParams({ a: "made+up/0123 4==" }).toString().slice(2), "made+up/0123 4=="]) expect(hide(`https://example.com/?key=${text}&a=1`)).toBe("https://example.com/?key=[SHOP_KEY]&a=1");
+  expect(hide(file)).toEqual({ ...file, client_secret: "[SHOP_FILE]", inner: { api_key: "[SHOP_FILE]" } });
 });

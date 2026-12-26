@@ -2,7 +2,7 @@
 
 GitHub, Stripe and Google Analytics are off until you turn them on. Calendar and Unread counts are not in this version yet: `vindu status` lists what is. The key stays on your machine and is sent only to its own provider. Every call only reads. If a permission is missing, `vindu status` says so.
 
-A script that your own Claude Code or Codex writes for a widget needs nothing from this file. It has all the rights of your account, as every own script has, and can use programs that are signed in on this machine, such as `gh`. What one run of it prints goes to vindu with the draft. Later runs send whatever it prints then, without asking again.
+A script that your own Claude Code or Codex writes for a widget needs nothing from this file. It has all the rights of your account, as every own script has, and can use programs that are signed in on this machine, such as `gh`. If it needs a key, you store it yourself with `vindu secret set <NAME>`, and the runner gives it to the scripts that name it. What one run of it prints goes to vindu with the draft. Later runs send whatever it prints then, without asking again.
 
 A list item (`-`) in this file is always one permission, and a `##` heading is always one source. The board's source cards and the tests read this file.
 

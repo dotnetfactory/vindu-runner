@@ -5,7 +5,7 @@
 // Times are whole Unix seconds. Every route is under /api/v1.
 
 /** Same as "version" in package.json. The board does not use it for the update notice, see PUBLISHED_RUNNER in the web app. */
-export const RUNNER_VERSION = "0.1.3";
+export const RUNNER_VERSION = "0.1.4";
 
 // --- Limits ---
 
@@ -85,6 +85,22 @@ export const MAC_SOURCES_SHIPPED: readonly string[] = [];
 
 /** Sources with a meaning of their own, also those that come later. No collector may have one of these names. */
 export const BUILT_IN_SOURCES: readonly string[] = ["machine", "ai_tools", "git", "script", "github", "stripe", "analytics", "calendar", "unread", "health", ...DEEP_SOURCES];
+
+/**
+ * How the customer turns on each source that everybody can have now, for his AI and for the pages of the site. `first`: what comes before the commands, which
+ * the steps in the help explain. `other`: the service, where the name of the source does not say it.
+ */
+export const TURN_ON: Record<string, { commands: string[]; first?: string; other?: string }> = {
+  machine: { commands: ["vindu source on machine"] },
+  ai_tools: { commands: ["vindu source on ai_tools"] },
+  git: { commands: ["vindu source on git --folder ~/src"] },
+  github: { first: "Get gh first, if you do not have it.", commands: ["gh auth login", "vindu source on github"] },
+  stripe: { first: "First make a key that can only read. The steps show how.", commands: ["vindu secret set STRIPE_KEY", "vindu source on stripe"] },
+  analytics: {
+    other: "Google Analytics", first: "First make a key. The steps show how. In the commands, key.json is its file and <id> your property ID.",
+    commands: ["vindu secret set ANALYTICS_KEY < key.json", "vindu source on analytics --property <id>"],
+  },
+};
 
 /** Whether this sender may push this source. If not: "not_allowed". Health also needs consent, which the server checks. */
 export function maySend(sender: Sender, source: string): boolean {

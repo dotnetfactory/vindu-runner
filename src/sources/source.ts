@@ -1,5 +1,6 @@
 // What a source is.
 import { LIMITS, type PushRequest, type SourceState } from "../protocol";
+import type { hideKeys } from "../state";
 
 export type Source = {
   /** The first part of each of its keys. Follows isField. */
@@ -12,8 +13,8 @@ export type Source = {
   usage: string;
   /** Has text that leaves the machine only after "vindu content on <name>". */
   hasContent?: boolean;
-  /** Names of the secrets it reads. "vindu source remove" forgets them. */
-  secrets?: readonly string[];
+  /** Names of the secrets it reads, or how they follow from its options. "vindu source remove" forgets them. */
+  secrets?: readonly string[] | ((options: any) => readonly string[]);
   /** Whether it reads them with these options. Without this function it always does. */
   needsSecrets?(options: any): boolean;
   /**
@@ -48,6 +49,8 @@ export type Run = {
   secrets: Record<string, string>;
   /** What the last run that worked returned as `memory`. Stored in run.json. */
   memory: any;
+  /** Finds the stored keys in what a program of the owner printed, see state.ts. Missing in "vindu draft", which does that itself. */
+  hideKeys?(): ReturnType<typeof hideKeys>;
   /** One line for the local log. "vindu preview" writes none. */
   log(text: string): void;
   /** Ends when the source is turned off or changed. The result is then thrown away. */
@@ -61,6 +64,9 @@ export type Collected = Omit<PushRequest, "sources"> & {
   /** Something went wrong, but the rest of this result is good. The source gets this state instead of "on", until the next run: say it again for as long as it is true. */
   problem?: SourceProblem;
 };
+
+/** `options` as they are stored for this source */
+export const secretNames = ({ secrets }: Source, options: unknown): readonly string[] => (typeof secrets === "function" ? secrets(options) : (secrets ?? []));
 
 /** Why a source cannot collect. "off" is for one that was deleted on the board. The text goes to "vindu status" and the log: never a value, a label or a secret. */
 export class SourceProblem extends Error {

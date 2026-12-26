@@ -15,9 +15,9 @@ import { BUILT_IN_SOURCES, DEEP_SOURCES, isName, RUNNER_VERSION, sourceOf, TOKEN
 import { preview, run } from "./run";
 import { isShipped, sandbox as realSandbox, type Sandbox } from "./sandbox";
 import { realClock } from "./schedule";
-import { sources as builtIn, type Source } from "./sources";
+import { secretNames, sources as builtIn, type Source } from "./sources";
 import { personalOn } from "./sources/notice";
-import { accountOf, DEFAULT_SERVER, hideKeys, isBlocked, report, setOn, State, type Config, type RunState } from "./state";
+import { accountOf, DEFAULT_SERVER, flock, hideKeys, isBlocked, report, setOn, State, type Config, type RunState } from "./state";
 
 const ITEMS_HELP = `
   vindu approve [<name>]              Read what AI wrote for this machine, and say yes or no
@@ -35,12 +35,13 @@ const HELP = `vindu ${RUNNER_VERSION}: sends numbers from this machine to your b
   vindu source on <name> [options]    Send a source to the board
   vindu source off <name>             Stop sending it. Its data stays on the board
   vindu source remove <name>          Stop sending it and delete its data on the board${CONTENT_HELP}
-  vindu secret set <NAME>             Store a key that a source needs, on this machine only${ITEMS_HELP}
+  vindu secret set <NAME>             Store a key that a source or a script needs, on this machine only
+  vindu secret remove <NAME>          Delete this key from this machine${ITEMS_HELP}
   vindu guide                         How your own AI builds a widget. It types this and the next three,
                                       with the text that your board gives you
   vindu keys <code> [<word>]          The names of your data on vindu, never a value
   vindu draft <code> <folder>         Try the widget in this folder and send a private preview
-  vindu finish <code>                 Start the script of a widget that you added to your board
+  vindu finish <code>                 Start the script of a widget that you added, if it did not start by itself
   vindu uninstall                     Remove the runner, its settings and its keys
   vindu --version`;
 
@@ -73,6 +74,7 @@ export async function main(argv: string[], sources: Source[] = builtIn, sandbox:
     else if (command === "source" && action === "remove" && name && !rest.length) await remove(state, sources, name);
     else if (command === "content" && (action === "on" || action === "off") && name && !rest.length) await setContent(state, sources, name, action === "on");
     else if (command === "secret" && action === "set" && name && !rest.length) await setSecret(state, name);
+    else if (command === "secret" && action === "remove" && name && !rest.length) removeSecret(state, name);
     else if (command === "approve" && argv.length <= 2 && !action?.startsWith("-")) return await approve(state, action);
     else if (command === "items" && argv.length === 1) listItems(state);
     else if (command === "remove" && argv.length === 2) removeItem(state, action);
@@ -80,10 +82,11 @@ export async function main(argv: string[], sources: Source[] = builtIn, sandbox:
     else if (command === "keys" && (argv.length === 2 || argv.length === 3) && areWords) return await keys(state, action, name);
     else if (command === "draft" && argv.length === 3 && areWords) return await draft(state, action, name);
     else if (command === "finish" && argv.length === 2 && areWords) return await finish(state, action);
+    else if (command === "finish" && argv.length === 3 && name === "--added") return await finish(state, action, true); // the service
     else if (command === "uninstall" && argv.length === 1) return await uninstall(state);
     else if (command === "run" && argv.length === 1) {
       endOnSignal(0);
-      await run({ state, sources, clock: realClock, random: Math.random, signal: new AbortController().signal, sandbox });
+      await run({ state, sources, clock: realClock, random: Math.random, signal: new AbortController().signal, sandbox, self: [process.execPath, ...(Bun.main.startsWith("/$bunfs/") ? [] : [Bun.main])] });
     } else if (command === "service" && (action === "on" || action === "off" || action === "status") && argv.length === 2) say(service(action));
     else {
       const missing = [...(sandbox.isMissing ? [ITEMS_HELP] : []), ...(sources.some(({ hasContent }) => hasContent) ? [] : [CONTENT_HELP])];
@@ -134,19 +137,22 @@ async function pair(state: State, sources: Source[], args: string[]) {
   const { deviceId, name, email, accountId, tokens } = done;
   if (!isName(name) || !String(tokens?.main).startsWith(TOKEN_PREFIXES.device)) throw new Error("vindu sent an answer this version does not know. Check for a newer version of the runner.");
 
-  const old = state.config();
-  const config: Config = { ...old, server, device: { id: deviceId, name, email: plain(email), accountId } };
   const now = state.run();
-  const isOther = accountOf(old) !== accountOf(config);
+  const { old, config, isOther, yeses } = state.alone(() => {
+    const old = state.config();
+    const config: Config = { ...old, server, device: { id: deviceId, name, email: plain(email), accountId } };
+    const isOther = accountOf(old) !== accountOf(config);
+    const yeses = isOther ? state.itemRecords(accountOf(old)).filter((r) => r.state === "approved").map((r) => r.name) : [];
+    // A yes was for the board it was given for. With the same account and server everything stays as it was.
+    if (isOther) state.forgetItems();
+    if (!old.device) firstSources(config, sources);
+    else if (isOther) config.sources = Object.fromEntries(Object.entries(old.sources).map(([name, { onSeq }]) => [name, { on: false, onSeq, content: false }]));
+    // The settings last and in one step: they hold the account and what is on, and the new tokens count only together with them (tokensOf).
+    state.writeTokens({ device: deviceId, server, main: tokens.main, deep: tokens.deep });
+    state.writeConfig(config);
+    return { old, config, isOther, yeses };
+  });
   const wasOn = old.device && isOther ? Object.keys(old.sources).filter((name) => old.sources[name].on && !isBlocked(name, old, now)) : [];
-  const yeses = isOther ? state.itemRecords(accountOf(old)).filter((r) => r.state === "approved").map((r) => r.name) : [];
-  // A yes was for the board it was given for. With the same account and server everything stays as it was.
-  if (isOther) state.forgetItems();
-  if (!old.device) firstSources(config, sources);
-  else if (isOther) config.sources = Object.fromEntries(Object.entries(old.sources).map(([name, { onSeq }]) => [name, { on: false, onSeq, content: false }]));
-  // The settings last and in one step: they hold the account and what is on, and the new tokens count only together with them (tokensOf).
-  state.writeTokens({ device: deviceId, server, main: tokens.main, deep: tokens.deep });
-  state.writeConfig(config);
   // Again: `vindu approve`, open in another window, can have stored one before it saw the new settings (see decide in items.ts)
   if (isOther) state.forgetItems();
 
@@ -190,37 +196,29 @@ function settingsOf(state: State, sources: Source[], name: string) {
 }
 
 async function turnOn(state: State, sources: Source[], name: string, args: string[]) {
-  const { source, config, entry } = settingsOf(state, sources, name);
-  if (!source) throw new Error(NOT_HERE(name));
-  setOn(source, entry, args);
-  state.writeConfig(config);
+  const { source, config } = state.alone(() => {
+    const { source, config, entry } = settingsOf(state, sources, name);
+    if (!source) throw new Error(NOT_HERE(name));
+    setOn(source, entry, args);
+    state.writeConfig(config);
+    return { source, config };
+  });
   say(`${name} is on.${config.device ? "" : " Type `vindu pair` to connect this machine to your board."}`);
   if (config.device) await source.setUp?.();
 }
 
 function turnOff(state: State, sources: Source[], name: string) {
-  const { config, entry } = settingsOf(state, sources, name);
-  entry.on = false;
-  state.writeConfig(config);
+  state.alone(() => {
+    const { config, entry } = settingsOf(state, sources, name);
+    entry.on = false;
+    state.writeConfig(config);
+    if (name === "script") state.forgetAllWaiting(); // the service would turn it on again
+  });
   say(`${name} is off. Its data stays on the board. To delete it: vindu source remove ${name}`);
 }
 
 async function remove(state: State, sources: Source[], name: string) {
-  const { source, config, entry } = settingsOf(state, sources, name);
-  config.sources[name] = { on: false, onSeq: entry.onSeq, content: false };
-  state.writeConfig(config);
-  const secrets = state.secrets();
-  const stored = (source?.secrets ?? []).filter((s) => Object.hasOwn(secrets, s));
-  for (const secret of stored) {
-    const user = sources.find((other) => {
-      const entry = config.sources[other.name];
-      return other !== source && entry?.on && other.secrets?.includes(secret) && (other.needsSecrets?.(entry.options) ?? true);
-    });
-    if (user) say(`${secret} stays on this machine, because ${user.name} uses it too.`);
-    else delete secrets[secret];
-  }
-  if (stored.length) state.writeSecrets(secrets);
-
+  const { source, config, entry } = state.alone(() => forgetSource(state, sources, name));
   const token = state.tokensOf(config)?.main;
   if (!config.device || !token) return say(`${name} is off.`);
   say(`${name} is off. Deleting its data on the board. This can take a minute.`);
@@ -232,23 +230,70 @@ async function remove(state: State, sources: Source[], name: string) {
   say(`The data of ${name} is deleted. To send it again: ${source?.usage ?? `vindu source on ${name}`}`);
 }
 
-async function setContent(state: State, sources: Source[], name: string, on: boolean) {
+/** The settings of a source, and the keys that nothing else needs */
+function forgetSource(state: State, sources: Source[], name: string) {
   const { source, config, entry } = settingsOf(state, sources, name);
-  if (on && !source?.hasContent) throw new Error(`${name} has no text to send. It sends numbers only.`);
-  entry.content = on;
+  config.sources[name] = { on: false, onSeq: entry.onSeq, content: false };
   state.writeConfig(config);
+  if (name === "script") state.forgetAllWaiting();
+  const secrets = state.secrets();
+  // A script can name any key, also that of a source which is only turned off
+  const isOfScripts = typeof source?.secrets === "function";
+  const isDeclared = ({ secrets }: Source, secret: string) => typeof secrets === "object" && secrets.includes(secret);
+  const stored = (source ? secretNames(source, entry.options) : []).filter((s) => Object.hasOwn(secrets, s));
+  for (const secret of stored) {
+    const user = sources.find((other) => {
+      const entry = config.sources[other.name];
+      if (other === source) return false;
+      return (entry?.on && secretNames(other, entry.options).includes(secret) && (other.needsSecrets?.(entry.options) ?? true)) || (isOfScripts && isDeclared(other, secret));
+    });
+    if (user) say(`${secret} stays on this machine, because ${user.name} uses it too.`);
+    else {
+      delete secrets[secret];
+      if (isOfScripts) say(`${secret} is deleted from this machine.`);
+    }
+  }
+  if (stored.length) state.writeSecrets(secrets);
+  // The file of a script may be gone or changed since, and its names with it
+  const left = isOfScripts ? Object.keys(secrets).filter((secret) => !sources.some((other) => isDeclared(other, secret))) : [];
+  if (left.length) say(`Still stored on this machine: ${left.join(", ")}. To delete one: vindu secret remove <NAME>`);
+  return { source, config, entry };
+}
+
+async function setContent(state: State, sources: Source[], name: string, on: boolean) {
+  const { source, config, entry } = state.alone(() => {
+    const found = settingsOf(state, sources, name);
+    if (on && !found.source?.hasContent) throw new Error(`${name} has no text to send. It sends numbers only.`);
+    found.entry.content = on;
+    state.writeConfig(found.config);
+    return found;
+  });
   say(on ? `The text of ${name} is sent too. To stop: vindu content off ${name}` : `Only the numbers of ${name} are sent.`);
   // The board keeps a text until a newer one comes. The source sends an empty one, but only while it is on.
   if (!on && source?.hasContent) say(entry.on ? "Text that is on the board goes away at the next run, usually within 15 minutes." : `Text that is on the board stays there. To delete it with the numbers: vindu source remove ${name}`);
   if (on && entry.on && config.device) await source?.setUp?.();
 }
 
+/** So that error output of a script, of which 100,000 characters are kept, never lies whole inside a key, also written for a web address */
+const MAX_SECRET_CHARS = 30_000;
+
 async function setSecret(state: State, name: string) {
   if (!/^[A-Z][A-Z0-9_]*$/.test(name)) throw new Error("A name has capital letters, digits and _, such as STRIPE_KEY.");
   const value = process.stdin.isTTY ? await typeHidden(`Value of ${name} (not shown): `) : (await Bun.stdin.text()).replace(/\r?\n$/, "");
   if (!value) throw new Error("Nothing was typed, so nothing is stored.");
-  state.writeSecrets({ ...state.secrets(), [name]: value });
+  if (value.length > MAX_SECRET_CHARS) throw new Error(`A key has at most ${MAX_SECRET_CHARS} characters, so nothing is stored.`);
+  state.alone(() => state.writeSecrets({ ...state.secrets(), [name]: value }));
   say(`${name} is stored on this machine.`);
+}
+
+function removeSecret(state: State, name: string) {
+  state.alone(() => {
+    const secrets = state.secrets();
+    if (!Object.hasOwn(secrets, name)) throw new Error("No key with this name is stored on this machine.");
+    delete secrets[name];
+    state.writeSecrets(secrets);
+  });
+  say(`${name} is deleted from this machine.`);
 }
 
 function typeHidden(question: string): Promise<string> {
@@ -295,9 +340,9 @@ async function show(state: State, sources: Source[], name: string | undefined, a
 
   const secrets = state.secrets();
   const memory = Object.fromEntries(Object.entries(now.sources).map(([name, about]) => [name, about.memory]));
-  const { pushes, said } = await preview({ sources: chosen.filter((s) => !isPersonal(s)), config, secrets, memory, clock: realClock });
+  const { pushes, said } = await preview({ sources: chosen.filter((s) => !isPersonal(s)), config, secrets, hideKeys: () => hideKeys(state, secrets), memory, clock: realClock });
 
-  const { hide, leaked } = hideKeys(state);
+  const { hide, leaked } = hideKeys(state, secrets);
   const shown: typeof pushes = hide(pushes);
 
   say("This is what vindu would send from this machine now. Nothing goes to vindu, and nothing is stored or changed.");
@@ -472,7 +517,6 @@ async function uninstall(state: State): Promise<number> {
  */
 async function lockHome(): Promise<boolean> {
   const isMac = process.platform === "darwin";
-  const { flock } = dlopen(isMac ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", { flock: { args: [T.i32, T.i32], returns: T.i32 } }).symbols;
   const errno = isMac
     ? dlopen("/usr/lib/libSystem.B.dylib", { __error: { args: [], returns: T.ptr } }).symbols.__error
     : dlopen("libc.so.6", { __errno_location: { args: [], returns: T.ptr } }).symbols.__errno_location;

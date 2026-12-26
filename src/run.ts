@@ -7,20 +7,27 @@ import { LIMITS, RUNNER_VERSION, sourceOf, type Command, type PushResponse, type
 import { fits, Queue, type Batch } from "./queue";
 import type { Sandbox } from "./sandbox";
 import { repeat, type Clock } from "./schedule";
-import { SourceProblem, type Run, type Source } from "./sources";
+import { secretNames, SourceProblem, type Run, type Source } from "./sources";
 import { NOTICE_SEC, noticeText, notifier, personalOn, type Notify } from "./sources/notice";
 import { runProgram, type RunProgram } from "./sources/program";
-import { accountOf, isBlocked, report, type Config, type RunState, type Secrets, type SourceRun, type SourceSettings, type State } from "./state";
+import { accountOf, hideKeys, isBlocked, report, type Config, type RunState, type Secrets, type SourceRun, type SourceSettings, type State } from "./state";
 
 const SETTINGS_MS = 2_000;
 /** Sources that run in the same minute share a push. */
 const GATHER_MS = 2_000;
 /** Between two calls of runner/next, so an answer that comes at once cannot make a tight loop. */
 const NEXT_MS = 1_000;
+/** Is a draft with a script added? Asked often in its first hour, while somebody looks at the board. */
+const ADDED_MS = 5_000;
+const ADDED_LATER_SEC = 30;
+/** The day of a code, and one more after "Add to board" */
+const CHAT_SEC = 2 * 24 * 60 * 60;
+const FINISH_TRIES = 3;
+const FINISH_SEC = 180;
 /** So many calls in a row ended early by the server mean that another runner uses the same token. */
 const CUT_SHORT = 3;
 
-export type Parts = { state: State; sources: Source[]; clock: Clock; random: () => number; fetch?: Fetch; notify?: Notify; signal: AbortSignal; sandbox: Sandbox; program?: RunProgram };
+export type Parts = { state: State; sources: Source[]; clock: Clock; random: () => number; fetch?: Fetch; notify?: Notify; signal: AbortSignal; sandbox: Sandbox; program?: RunProgram; /** The command that starts this program again */ self?: string[] };
 
 /** Runs until the signal ends. Before pairing, and after the machine was removed, it only watches the settings. */
 export async function run(parts: Parts): Promise<void> {
@@ -42,7 +49,7 @@ export async function run(parts: Parts): Promise<void> {
 type Paired = Config & { device: NonNullable<Config["device"]> };
 
 /** One pairing, until the machine is removed (gives true), paired again or uninstalled. */
-async function connected({ state, sources, clock, random, fetch, notify = notifier(), signal, sandbox, program = runProgram }: Parts, config: Paired, token: string, last: RunState, checked: Promise<string | undefined>) {
+async function connected({ state, sources, clock, random, fetch, notify = notifier(), signal, sandbox, program = runProgram, self = [] }: Parts, config: Paired, token: string, last: RunState, checked: Promise<string | undefined>) {
   const { id } = config.device;
   const account = accountOf(config)!;
   const client = new Client(config.server, clock, fetch);
@@ -123,7 +130,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
     if (!settings?.on || (before && settings.onSeq !== before.onSeq)) queue.drop((key) => sourceOf(key) === name);
     if (before?.content && !settings?.content) queue.drop((key) => sourceOf(key) === name && queue.classOf(key) === "content");
 
-    const own = secretsOf(source, secrets);
+    const own = secretsOf(source, secrets, settings?.options);
     const active = settings?.on && !isBlocked(name, config, now);
     const text = active ? JSON.stringify([settings, own]) : "";
     const loop = loops.get(name);
@@ -133,7 +140,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
     if (!active) return;
     const stop = new AbortController();
     loops.set(name, { settings: text, stop });
-    void repeat(everySecOf(source, settings.options), clock, stop.signal, () => collect(source, own, stop.signal));
+    void repeat(everySecOf(source, settings.options), clock, stop.signal, () => collect(source, secretsOf(source, secrets, settings.options), stop.signal)); // read again: a script names its keys itself
   }
 
   async function watchSettings() {
@@ -153,7 +160,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
       Object.assign(about, { state, reason });
     };
     try {
-      const done = await gather(source, { sources: config.sources, secrets: own, about, queue, lastDoc, clock, log, signal: stopped });
+      const done = await gather(source, { sources: config.sources, secrets: own, hideKeys: () => hideKeys(state, own), about, queue, lastDoc, clock, log, signal: stopped });
       if (!done) return;
       Object.assign(about, { lastOk: done.minute }, done.memory !== undefined && { memory: done.memory });
       setState(done.problem?.state ?? "on", done.problem?.message ?? done.note);
@@ -236,6 +243,45 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
     }
   }
 
+  // --- Scripts of a chat with the customer's own AI ---
+
+  /**
+   * The press on "Add to board" is his yes, so nothing is left for him to do. Only a script that waits on this machine with the
+   * hash of the added one: the server cannot name another. "vindu finish" does the work, because only a command writes the settings.
+   */
+  async function startAdded() {
+    /** By the code: when the board was asked last, and how often the script `hash` failed to start */
+    const tried = new Map<string, { at: number; hash?: string; tries: number }>();
+    while (!over.signal.aborted) {
+      await clock.sleep(ADDED_MS, over.signal);
+      for (const waiting of quietly(() => state.waitingScripts()) ?? []) {
+        if (over.signal.aborted) return;
+        const { code, hashes } = waiting;
+        const forget = (hash?: string) => {
+          tried.delete(code);
+          quietly(() => state.forgetWaiting(waiting, hash));
+        };
+        const since = (at: number) => Math.abs(seconds() - at); // the clock may have been wrong
+        const last = tried.get(code) ?? { at: 0, tries: 0 };
+        if (waiting.account !== account || since(waiting.at) > CHAT_SEC) { forget(); continue; }
+        if ((last.tries || since(waiting.at) > 3600) && since(last.at) < ADDED_LATER_SEC) continue;
+        tried.set(code, { ...last, at: seconds() });
+        const answer = await client.call("POST", "/runner/make", { token, body: { code }, signal: over.signal });
+        // Stopped, over, or its widget is gone. A 404 without this code can come from a proxy
+        if (answer.status === 404 && answer.body?.code === "not_found") forget();
+        const hash = answer.body?.added?.script?.hash;
+        if (!isOk(answer) || answer.body?.waiting || !hashes.includes(hash)) continue;
+        // It looks itself if the script still waits: he can turn his scripts off at any moment, also during that call
+        const { code: exit, out, err } = await program([...self, "finish", code, "--added"], { limitSec: FINISH_SEC, signal: over.signal, isOurs: true });
+        if (over.signal.aborted) return;
+        const tries = last.hash === hash ? last.tries + 1 : 1;
+        tried.set(code, { at: seconds(), hash, tries });
+        if (exit !== 0) log(`A script that was added is not started: ${hideKeys(state).hide((out + err).replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim()).slice(0, 500)}`);
+        if (exit === 0 || tries >= FINISH_TRIES) forget(hash);
+      }
+    }
+  }
+
   // --- The open call ---
 
   async function next() {
@@ -301,7 +347,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
     settingsText = "";
     readSettings();
   });
-  await Promise.all([watchSettings(), push(), next(), repeat(60, clock, over.signal, giveNotice)]);
+  await Promise.all([watchSettings(), push(), next(), startAdded(), repeat(60, clock, over.signal, giveNotice)]);
   signal.removeEventListener("abort", end);
   return now.removed;
 }
@@ -309,15 +355,15 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
 // --- From a source to the body of a push. The service and "vindu preview" both go through here, so they cannot differ. ---
 
 const everySecOf = ({ everySec }: Source, options: unknown) => (typeof everySec === "number" ? everySec : everySec(options));
-const secretsOf = (source: Source, secrets: Secrets): Secrets => Object.fromEntries((source.secrets ?? []).filter((s) => Object.hasOwn(secrets, s)).map((s) => [s, secrets[s]]));
+const secretsOf = (source: Source, secrets: Secrets, options: unknown): Secrets => Object.fromEntries(secretNames(source, options).filter((s) => Object.hasOwn(secrets, s)).map((s) => [s, secrets[s]]));
 
-type Gather = Pick<Run, "secrets" | "log" | "signal"> & Pick<Config, "sources"> & { about: SourceRun; queue: Queue; lastDoc: Map<string, number>; clock: Clock };
+type Gather = Pick<Run, "secrets" | "hideKeys" | "log" | "signal"> & Pick<Config, "sources"> & { about: SourceRun; queue: Queue; lastDoc: Map<string, number>; clock: Clock };
 
 const TOO_LARGE = `A definition or a document is larger than one push may be (${LIMITS.pushBytes / 1024} KB), so it is left out. The rest is sent.`;
 const onSeqOf = (sources: Config["sources"]) => Object.fromEntries(Object.entries(sources).map(([name, { onSeq }]) => [name, onSeq]));
 
 /** Runs a source once and puts its data into the queue. Gives nothing when the source was stopped meanwhile. */
-async function gather(source: Source, { sources, secrets, about, queue, lastDoc, clock, log, signal }: Gather) {
+async function gather(source: Source, { sources, secrets, hideKeys, about, queue, lastDoc, clock, log, signal }: Gather) {
   const { options, content } = sources[source.name];
   const everySec = everySecOf(source, options);
   const slotOf = (time: number) => Math.floor(time / everySec) * everySec;
@@ -330,6 +376,7 @@ async function gather(source: Source, { sources, secrets, about, queue, lastDoc,
     content,
     secrets,
     memory: about.memory,
+    hideKeys,
     log,
     signal,
   });
@@ -357,7 +404,7 @@ const nextPush = (queue: Queue, { sources }: Pick<Config, "sources">, clock: Clo
  * For "vindu preview": what the service would push after its first run of these sources on a new pairing, and what each says
  * about it. `memory` is what they remember. Sends and stores nothing.
  */
-export async function preview({ sources, config, secrets, memory, clock }: { sources: Source[]; config: Pick<Config, "sources">; secrets: Secrets; memory: Record<string, unknown>; clock: Clock }) {
+export async function preview({ sources, config, secrets, hideKeys, memory, clock }: Pick<Run, "hideKeys"> & { sources: Source[]; config: Pick<Config, "sources">; secrets: Secrets; memory: Record<string, unknown>; clock: Clock }) {
   const queue = new Queue();
   const lastDoc = new Map<string, number>();
   const { signal } = new AbortController();
@@ -366,7 +413,7 @@ export async function preview({ sources, config, secrets, memory, clock }: { sou
     sources.map(async (source) => {
       const { name } = source;
       try {
-        const done = await gather(source, { sources: config.sources, secrets: secretsOf(source, secrets), about: { memory: memory[name] }, queue, lastDoc, clock, log: () => {}, signal });
+        const done = await gather(source, { sources: config.sources, secrets: secretsOf(source, secrets, config.sources[name].options), hideKeys, about: { memory: memory[name] }, queue, lastDoc, clock, log: () => {}, signal });
         said[name] = done?.problem?.message ?? done?.note;
       } catch (error) {
         said[name] = problemOf(error).message;

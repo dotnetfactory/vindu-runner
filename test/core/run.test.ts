@@ -4,10 +4,10 @@ import { join } from "node:path";
 import { FAKE, FakeServer, type Recorded } from "../../scripts/fake-server";
 import type { Fetch } from "../../src/client";
 import { LIMITS } from "../../src/protocol";
-import { preview, run } from "../../src/run";
+import { type Parts, preview, run } from "../../src/run";
 import { SourceProblem, type Collected, type Run, type Source } from "../../src/sources";
 import { script } from "../../src/sources/script";
-import { State } from "../../src/state";
+import { accountOf, State } from "../../src/state";
 import { FakeClock, newHome, settle } from "./helpers";
 
 setDefaultTimeout(60_000); // some tests go through thousands of steps, and this machine may be busy
@@ -74,7 +74,7 @@ function machine({ sources = [counter("machine")] as Source[], paired = true, ra
   }
   const stop = new AbortController();
   /** `at` is another folder with settings: a copy of this machine. */
-  const start = (at = state) => void run({ state: at, sources, clock, random, fetch, signal: stop.signal, sandbox: noSandbox });
+  const start = (at = state, more: Partial<Parts> = {}) => void run({ state: at, sources, clock, random, fetch, signal: stop.signal, sandbox: noSandbox, ...more });
   const pushes = () => server.to("/push");
   return {
     clock, server, state, start, stop, pair, set, pushes,
@@ -822,5 +822,123 @@ describe("preview", () => {
     await m.clock.advance(5 * SEC);
     expect(pushes.map(({ points }) => points.length)).toEqual([LIMITS.pushPoints, 1]);
     expect(m.pushes().map((r) => r.body)).toEqual(pushes);
+  });
+});
+
+test("a key that is replaced just before a run is still hidden, as the run got it", async () => {
+  const hidden: unknown[] = [];
+  const m: ReturnType<typeof machine> = machine({ sources: [counter("shop", { secrets: ["SHOP_KEY"], collect: async ({ secrets, hideKeys }) => {
+    m.state.writeSecrets({ SHOP_KEY: "made-up-new" });
+    hidden.push(hideKeys!().hide([secrets.SHOP_KEY, "made-up-new"]));
+    return {};
+  } })] });
+  m.state.writeSecrets({ SHOP_KEY: "made-up-old" });
+  m.start();
+  await m.clock.advance(5 * SEC);
+  expect(hidden[0]).toEqual(["[SHOP_KEY]", "[SHOP_KEY]"]);
+});
+
+describe("a script of a chat that waits for Add to board", () => {
+  const WAITING = { code: "K7QM42XD", hash: "a".repeat(64), account: "" };
+  const ADDED = { w: 6, h: 3, script: { name: "orders", hash: WAITING.hash, everyMin: 60 } };
+  function chat({ exit = [0], more = {} }: { exit?: number[]; more?: object } = {}) {
+    const m = machine();
+    const started: string[][] = [];
+    const program: Parts["program"] = async (command) => (started.push(command), { ended: "exit", code: exit[Math.min(started.length, exit.length) - 1], out: "why it\nfailed", err: "" });
+    m.server.make = { code: "K7QM-42XD", machine: FAKE.name, keys: [] };
+    m.state.addWaiting({ ...WAITING, account: accountOf(m.state.config())!, at: m.seconds(), ...more });
+    m.start(m.state, { program, self: ["vindu"] });
+    const asked = () => m.server.to("/runner/make").length;
+    return { ...m, started, asked };
+  }
+
+  test("starts once, within seconds of the press, and then asks no more", async () => {
+    const m = chat();
+    await m.clock.advance(MIN);
+    expect(m.started).toEqual([]);
+    m.server.make!.added = ADDED;
+    await m.clock.advance(6 * SEC);
+    expect(m.started).toEqual([["vindu", "finish", "K7QM42XD", "--added"]]);
+    const before = m.asked();
+    await m.clock.advance(HOUR);
+    expect([m.started.length, m.asked(), m.state.waitingScripts()]).toEqual([1, before, []]);
+  });
+
+  test("not another script than the one that waits here, and not while a newer draft waits", async () => {
+    const m = chat();
+    m.server.make!.added = { ...ADDED, script: { ...ADDED.script, hash: "b".repeat(64) } };
+    await m.clock.advance(MIN);
+    m.server.make!.added = ADDED;
+    m.server.make!.waiting = true;
+    await m.clock.advance(MIN);
+    expect(m.started).toEqual([]);
+  });
+
+  test("tries three times, half a minute apart, says why in the log and stops", async () => {
+    const m = chat({ exit: [1] });
+    m.server.make!.added = ADDED;
+    await m.clock.advance(HOUR);
+    expect([m.started.length, m.state.waitingScripts()]).toEqual([3, []]);
+    expect(m.log()).toContain("A script that was added is not started: why it failed");
+  });
+
+  test("asks less often after an hour, and forgets what is over, stopped or of another account", async () => {
+    const ago = (hours: number) => ({ more: { at: Math.floor(new FakeClock().now() / 1000) - hours * 3600 } });
+    const old = chat(ago(47));
+    await old.clock.advance(10 * MIN);
+    expect([19, 20, 21]).toContain(old.asked());
+    const over = chat(ago(49));
+    await over.clock.advance(MIN);
+    expect([over.asked(), over.state.waitingScripts()]).toEqual([0, []]);
+    const other = chat({ more: { account: "somebody else" } });
+    await other.clock.advance(MIN);
+    expect([other.asked(), other.state.waitingScripts()]).toEqual([0, []]);
+    const stopped = chat();
+    stopped.server.make = undefined;
+    await stopped.clock.advance(MIN);
+    expect([stopped.asked(), stopped.state.waitingScripts()]).toEqual([1, []]);
+  });
+
+  test("a 404 that is not from vindu forgets nothing", async () => {
+    const m = chat();
+    m.server.reply("/runner/make", 404, "<html>", 1);
+    await m.clock.advance(6 * SEC);
+    m.server.make!.added = ADDED;
+    await m.clock.advance(6 * SEC);
+    expect([m.asked(), m.started.length, m.state.waitingScripts()]).toEqual([2, 1, []]);
+  });
+
+  test("the same script added again and again has three tries each time, and no more", async () => {
+    const m = chat({ exit: [0, 0, 0, 1] });
+    m.server.make!.added = ADDED;
+    const again = () => m.state.addWaiting({ ...WAITING, account: accountOf(m.state.config())!, at: m.seconds() });
+    for (const _ of [1, 2, 3]) {
+      await m.clock.advance(6 * SEC);
+      again();
+    }
+    expect(m.started).toHaveLength(3);
+    await m.clock.advance(HOUR);
+    expect([m.started.length, m.state.waitingScripts()]).toEqual([6, []]);
+  });
+
+  test("a clock that was hours ahead does not stop it", async () => {
+    const m = chat({ more: { at: Math.floor(new FakeClock().now() / 1000) - 2 * 3600 } });
+    await m.clock.advance(6 * SEC);
+    m.server.make!.added = ADDED;
+    m.clock.jump(-5 * HOUR);
+    await m.clock.advance(MIN);
+    expect(m.started).toHaveLength(1);
+  });
+
+  test("of two drafts the added one starts, also when the server did not say that it has the newer. The newer one waits on", async () => {
+    const m = chat();
+    const newer = { ...WAITING, hash: "b".repeat(64), account: accountOf(m.state.config())!, at: m.seconds() + 1 };
+    m.state.addWaiting(newer);
+    m.server.make!.added = ADDED;
+    await m.clock.advance(6 * SEC);
+    expect([m.started.length, m.state.waitingScripts().map(({ hashes }) => hashes)]).toEqual([1, [[newer.hash]]]);
+    m.server.make!.added = { ...ADDED, script: { ...ADDED.script, hash: newer.hash } };
+    await m.clock.advance(6 * SEC);
+    expect([m.started.length, m.state.waitingScripts()]).toEqual([2, []]);
   });
 });

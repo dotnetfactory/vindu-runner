@@ -1,11 +1,14 @@
-// The files in ~/.vindu. Commands write config, tokens and secrets. Only the service writes run.json. So two processes
-// never write the same file. Of an item, in items/, a command writes the files and the service only deletes them. On a Mac, runner-personal reads config and tokens and writes personal.json. Other programs of the same user can read and change these files.
+// The files in ~/.vindu. Commands write config, tokens and secrets, one command at a time (see alone). Only the service writes run.json. Of an item, in items/, a command writes the files and the service only deletes them. On a Mac, runner-personal reads config and tokens and writes personal.json. Other programs of the same user can read and change these files.
+import { dlopen, FFIType as T } from "bun:ffi";
 import { appendFileSync, chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { RUNNER_VERSION, type ItemKind, type ItemReport, type NextRequest, type SourceState } from "./protocol";
 import { SHIPPED } from "./sandbox";
 import type { Source } from "./sources";
+
+/** The system's own lock on an open file or folder */
+export const flock = (file: number, how: number) => dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", { flock: { args: [T.i32, T.i32], returns: T.i32 } }).symbols.flock(file, how);
 
 export const DEFAULT_SERVER = "https://www.vindu.day";
 const LOG_BYTES = 1024 * 1024;
@@ -27,6 +30,9 @@ export type Secrets = Record<string, string>;
  * `account` is whose board he said it for, see accountOf. 0.1.0 and 0.1.1 did not store it: such a yes counts for nobody, and is asked again.
  */
 export type ItemRecord = { account: string; id: string; kind: ItemKind; name: string; sha256: string; approvedAt: number; state: "approved" | "removed" };
+
+/** The scripts of a chat that wait for "Add to board", by their SHA-256, the newest last. A command writes it and the service deletes it, one at a time (see alone). `at`: the last draft. */
+export type WaitingScripts = { code: string; hashes: string[]; account: string; at: number };
 
 /** What the service knows about one source, or about one collector under the first part of its keys. */
 export type SourceRun = {
@@ -101,6 +107,25 @@ export class State {
     }
   };
 
+  private isAlone = false;
+  /**
+   * Reads and writes with no other vindu in between: a command that works from what it read before would bring back what was just
+   * turned off or removed. Nothing in `work` may wait. The system frees the lock, also after a crash.
+   */
+  alone<R>(work: () => R): R {
+    if (this.isAlone || !existsSync(this.dir)) return work(); // the first command on this machine
+    const folder = openSync(this.dir, "r");
+    try {
+      // shortcut: a home folder that knows no locks, as some on a network, is no reason to stop. Then nothing keeps two apart
+      flock(folder, 2); // LOCK_EX
+      this.isAlone = true;
+      return work();
+    } finally {
+      this.isAlone = false;
+      closeSync(folder);
+    }
+  }
+
   writeConfig = (config: Config) => this.write("config.json", config);
   writeTokens = (tokens: Tokens) => this.write("tokens.json", tokens);
   writeSecrets = (secrets: Secrets) => this.write("secrets.json", secrets);
@@ -141,6 +166,39 @@ export class State {
 
   /** All of them, also what lies there damaged. */
   forgetItems = () => rmSync(join(this.dir, "items"), { recursive: true, force: true });
+
+  /** One for each chat. A damaged one is left out. */
+  waitingScripts(): WaitingScripts[] {
+    const dir = join(this.dir, "chats");
+    return (existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")) : []).flatMap((name) => {
+      try {
+        const waiting: WaitingScripts = this.read(`chats/${name}`);
+        return `${waiting.code}.json` === name && Array.isArray(waiting.hashes) ? waiting : [];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  private waitingOf = (code: string) => this.waitingScripts().find((one) => one.code === code);
+  addWaiting({ code, hash, account, at }: Omit<WaitingScripts, "hashes"> & { hash: string }) {
+    this.alone(() => {
+      const before = this.waitingOf(code);
+      const others = before?.account === account ? before.hashes.filter((one) => one !== hash) : [];
+      this.write(`chats/${code}.json`, { code, hashes: [...others, hash], account, at } satisfies WaitingScripts);
+    });
+  }
+  /** `hash`: only the drafts up to this one, because he can still add a newer one. Without it all, unless a newer one came since. */
+  forgetWaiting({ code, at }: WaitingScripts, hash?: string) {
+    if (this.waitingOf(code)) this.alone(() => { // "vindu uninstall" can have taken the folder away
+      const now = this.waitingOf(code);
+      if (!now || (!hash && now.at !== at)) return;
+      const newer = hash ? now.hashes.slice(now.hashes.indexOf(hash) + 1) : [];
+      if (newer.length) this.write(`chats/${code}.json`, { ...now, hashes: newer });
+      else rmSync(join(this.dir, `chats/${code}.json`), { force: true });
+    });
+  }
+  forgetAllWaiting = () => this.alone(() => rmSync(join(this.dir, "chats"), { recursive: true, force: true }));
 
   /** Does nothing after "vindu uninstall" took the folder away. */
   writeRun(run: RunState) {
@@ -236,30 +294,60 @@ export const isBlocked = (name: string, config: Config, run: RunState) => (run.s
 
 /**
  * No source may send a key, but a script of the owner can. The screen is no place for it, and the owner must know. `hide`
- * puts the name of each stored key and token in its place, and `leaked` has the names it found.
+ * puts the name of each stored key and token in its place, and `leaked` has the names it found. `given`: the keys that the
+ * script got, because one of them can be replaced or removed by now. `hideInErrors` is for error output, which can begin or end
+ * in the middle of a key: only its end is kept, and a program can be ended while it writes.
  */
-export function hideKeys(state: State) {
+export function hideKeys(state: State, given: Secrets = {}) {
   const stored = [
-    ...Object.entries(state.secrets()).flatMap(([name, secret]) => [[name, secret], [name, privateKey(secret)]]),
+    ...[...Object.entries(state.secrets()), ...Object.entries(given)].flatMap(([name, secret]) => [[name, secret], ...keysIn(secret).map((inner) => [name, inner])]),
     ...Object.entries(state.tokens() ?? {}).map(([name, token]) => [`tokens.${name}`, token]),
   ]
+    .map(([name, secret]) => [name, secret?.trim()])
     .filter(([name, secret]) => secret && name !== "tokens.device" && name !== "tokens.server") // these are no secrets
-    .sort(([, a], [, b]) => b.length - a.length); // a key can start with another one
+    // As it was pasted, but a program can drop a space around it; in JSON; and in a web address, which an error often names
+    .flatMap(([name, secret]) => [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret), String(new URLSearchParams([["", secret]])).slice(1)].map((form) => [name, form]));
   const leaked = new Set<string>();
+  /** The names in place of the keys. All places are looked up in `text` as it is, so no key is cut by the name of another one. */
+  const masked = (text: string, isCut = false) => {
+    const places: { from: number; to: number; name: string }[] = [];
+    for (const [name, secret] of stored) {
+      for (let at = text.indexOf(secret); at >= 0; at = text.indexOf(secret, at + 1)) places.push({ from: at, to: at + secret.length, name });
+      // Half a key at both ends. From 4 characters on: fewer say nothing about a key, and stand at the end of many a word
+      const half = (isThere: (length: number) => boolean) => {
+        for (let length = isCut ? secret.length - 1 : 0; length >= 4; length--) if (isThere(length)) return length;
+      };
+      const [end, start] = [half((length) => text.startsWith(secret.slice(-length))), half((length) => text.endsWith(secret.slice(0, length)))];
+      if (end) places.push({ from: 0, to: end, name });
+      if (start) places.push({ from: text.length - start, to: text.length, name });
+    }
+    let [shown, done] = ["", 0];
+    for (const { from, to, name } of places.sort((a, b) => a.from - b.from || b.to - a.to)) {
+      leaked.add(name);
+      if (from >= done) shown += `${text.slice(done, from)}[${name}]`;
+      done = Math.max(done, to);
+    }
+    return shown + text.slice(done);
+  };
   const hide = (value: unknown): any => {
-    if (typeof value === "string") return stored.reduce((text, [name, secret]) => (text.includes(secret) ? (leaked.add(name), text.replaceAll(secret, () => `[${name}]`)) : text), value);
+    if (typeof value === "string") return masked(value);
     if (typeof value === "number") return hide(stored.find(([, secret]) => Number(secret) === value)?.[1]) ?? value;
     if (Array.isArray(value)) return value.map(hide);
     return value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [hide(key), hide(inner)])) : value;
   };
-  return { hide, leaked };
+  const hideInErrors = (text: string) => masked(text, true);
+  return { hide, hideInErrors, leaked };
 }
 
-/** The key inside a stored file of Google, without the line end that programs often drop. Empty for any other secret. */
-function privateKey(secret: string): string {
+/** The keys inside a stored JSON file, such as that of Google, also as the file writes them (`\u003d` for `=`). None in any other secret. */
+function keysIn(secret: string): string[] {
+  const found: string[] = [];
   try {
-    return String(JSON.parse(secret)?.private_key ?? "").trim();
-  } catch {
-    return "";
-  }
+    const look = (name: string, value: unknown, { source }: { source?: string } = {}) => {
+      if (typeof value === "string" && /(key|secret|token|password)$/i.test(name)) found.push(value, ...(source ? [source.slice(1, -1)] : []));
+      return value;
+    };
+    JSON.parse(secret, look);
+  } catch {} // no JSON
+  return found;
 }

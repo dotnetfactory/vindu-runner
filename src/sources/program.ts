@@ -7,22 +7,25 @@
 export type Output = { ended: "exit" | "time" | "size" | "memory" | "not_started"; code: number | null; out: string; err: string };
 /**
  * `keepEnd`: a longer output does not end the program, only its last part of about `limitBytes` is kept. `limitMemory` is for
- * the program and what it has started together, looked at once a second.
+ * the program and what it has started together, looked at once a second. `hide` takes the keys out of the error output before it
+ * is cut, because nothing finds half a key. `isOurs`: it is vindu itself, which ends what it has started when it is asked to end.
  */
-export type Limits = { limitSec?: number; limitBytes?: number; keepEnd?: boolean; limitMemory?: number; env?: Record<string, string | undefined>; cwd?: string; signal?: AbortSignal };
+export type Limits = { limitSec?: number; limitBytes?: number; keepEnd?: boolean; limitMemory?: number; env?: Record<string, string | undefined>; cwd?: string; signal?: AbortSignal; hide?: (text: string) => string; isOurs?: boolean };
 /** A parameter of each source, so tests can answer instead of a real program. */
 export type RunProgram = typeof runProgram;
 
-/** Of the error output, only the end is kept. */
+/** Of the error output, only the end is given, from the start of a line. Until the program ends more is kept, so that a long key is whole. */
 export const ERROR_CHARS = 2_000;
+const KEPT_CHARS = 100_000;
+const TOO_LONG = `(one line of more than ${ERROR_CHARS} characters, left out)`;
 
 /** The process groups that run now. Nothing else would end them when this program ends. */
-const groups = new Set<number>();
-process.on("exit", () => groups.forEach(kill));
+const groups = new Map<number, NodeJS.Signals>();
+process.on("exit", () => groups.forEach((signal, group) => kill(group, signal)));
 
-function kill(group: number) {
+function kill(group: number, signal: NodeJS.Signals = "SIGKILL") {
   try {
-    process.kill(-group, "SIGKILL");
+    process.kill(-group, signal);
   } catch {} // already gone
 }
 
@@ -37,7 +40,7 @@ async function memoryOf(group: number): Promise<number> {
   }
 }
 
-export async function runProgram(command: string[], { limitSec = 20, limitBytes = 16 * 1024 * 1024, keepEnd = false, limitMemory, env, cwd, signal }: Limits = {}): Promise<Output> {
+export async function runProgram(command: string[], { limitSec = 20, limitBytes = 16 * 1024 * 1024, keepEnd = false, limitMemory, env, cwd, signal, hide = (text) => text, isOurs }: Limits = {}): Promise<Output> {
   let ended: Output["ended"] = "exit";
   let child;
   try {
@@ -47,11 +50,12 @@ export async function runProgram(command: string[], { limitSec = 20, limitBytes 
     return { ended: "not_started", code: null, out: "", err: "" };
   }
   const { pid } = child;
-  groups.add(pid);
+  const last = isOurs ? "SIGTERM" : "SIGKILL";
+  groups.set(pid, last);
   const givenUp = Promise.withResolvers<void>();
   const stop = (why: Output["ended"]) => {
     if (ended === "exit") ended = why;
-    kill(pid);
+    kill(pid, last);
     // A program that left the group can keep the output open for ever.
     setTimeout(givenUp.resolve, 1_000);
   };
@@ -76,7 +80,7 @@ export async function runProgram(command: string[], { limitSec = 20, limitBytes 
         chunks.push(chunk);
         while (keepEnd && bytes - chunks[0].length >= limitBytes) bytes -= chunks.shift()!.length;
       }),
-      read(child.stderr, (chunk) => void (err = (err + decoder.decode(chunk, { stream: true })).slice(-ERROR_CHARS))),
+      read(child.stderr, (chunk) => void (err = (err + decoder.decode(chunk, { stream: true })).slice(-KEPT_CHARS))),
       child.exited,
     ]);
     await Promise.race([all, givenUp.promise]);
@@ -87,5 +91,7 @@ export async function runProgram(command: string[], { limitSec = 20, limitBytes 
     clearInterval(watch);
     signal?.removeEventListener("abort", abort);
   }
+  err = hide(err);
+  if (err.length > ERROR_CHARS) err = err.slice(-ERROR_CHARS).replace(/^[^\n]*\n?/, "") || TOO_LONG;
   return { ended, code: ended === "exit" ? child.exitCode : null, out: Buffer.concat(chunks).toString(), err };
 }

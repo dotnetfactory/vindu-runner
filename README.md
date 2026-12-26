@@ -71,7 +71,7 @@ Settings, keys and a small log are in `~/.vindu`. Only your account and an admin
 
 For another source, name it with its options, such as `vindu preview git --folder <path>`. That does not turn it on.
 
-It calls nothing at vindu, stores nothing and changes no setting. The data comes from the same code that makes a real push. The source itself runs as always: `github`, `stripe` and `analytics` ask their provider, and `script` starts your program. On a machine that is connected it shows the sources that are on now, as a first push would hold them. If a push would hold one of your stored keys, the preview prints the key's name in its place and warns you. It knows a key as you stored it, also as a number, and the private key inside the file for `analytics`. It does not know a key that your own script has changed or cut.
+It calls nothing at vindu, stores nothing and changes no setting. The data comes from the same code that makes a real push. The source itself runs as always: `github`, `stripe` and `analytics` ask their provider, and `script` starts your program. On a machine that is connected it shows the sources that are on now, as a first push would hold them. If your script prints one of your stored keys, the preview says so and shows nothing of that script, because a push would not send it either. vindu knows a key as you stored it, also as a number, and the private key inside the file for `analytics`. It does not know a key that your own script has changed or cut.
 
 ## Build a widget with your own AI
 
@@ -80,15 +80,16 @@ Your own Claude Code or Codex can build a widget with you in a chat. It uses no 
 - `vindu guide` prints how a widget is built. It is part of the runner and calls nobody.
 - `vindu keys <code>` prints the names of all your data on vindu, with their units and fields. It never prints a value.
 - `vindu draft <code> <folder>` checks the widget in this folder and sends it to your board as a private preview. Only you can add it, with "Add to board".
-- `vindu finish <code>` starts the script of a widget that you added.
+- `vindu finish <code>` starts the script of a widget that you added. You need it only if the script did not start by itself.
 
 No command asks a question, because an AI would answer it.
 
 If the data is not on vindu yet, your AI makes a script that brings it:
 
 - With the draft, vindu copies the script to `~/vindu-scripts/<name>` and runs it there once, for at most 30 seconds, with an almost empty environment. **What this run prints goes to vindu before you have seen it.** You see it at the preview. It is deleted when you add or discard the draft.
-- A run that prints one of your stored keys is not sent. vindu knows a key as you stored it, not one that the script has changed or cut.
-- Only `vindu finish <code>` lets the script run regularly, and only when it is the same file as the one that you added. Later runs send whatever the script prints then, without asking again.
+- If the data is at a service that needs a login, your AI asks you to type `vindu secret set <NAME>` in a terminal window of your own. The key stays on this machine. vindu gives it only to a script with the line `# vindu secrets: <NAME>` near its top. Your AI does not need to see the key, so never paste it into the chat. To delete it: `vindu secret remove <NAME>`.
+- No run that prints one of your stored keys is sent, neither the first one nor a later one. vindu knows a key as you stored it, not one that the script has changed or cut.
+- When you press "Add to board", vindu starts the script by itself, in about a minute, and only when it is the same file as the one that you added. From then on it runs regularly. Later runs send whatever else the script prints then, without asking again.
 - The script before it stays beside the new one as `before`. The script of another chat, or one of your own, is never replaced.
 - If you turned your scripts off, none of these commands turns them on again.
 

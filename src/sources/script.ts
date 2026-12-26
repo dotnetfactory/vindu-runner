@@ -1,5 +1,5 @@
 // The owner's own programs. Each prints the body of a push as JSON, and its keys get "script.<name>." in front.
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, closeSync, constants, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -12,6 +12,24 @@ const USAGE = "vindu source on script --name <name> --path <file> --every <minut
 const MAX_MINUTES = LIMITS.intervalMaxSec / 60;
 const CLASSES: readonly KeyClass[] = ["normal", "content", "health"];
 
+/** The keys that a script asks for, in a line at its top such as "# vindu secrets: SHOP_KEY". Whoever reads the script sees them there. */
+export const secretsIn = (text: string) => /^\W*vindu secrets:([A-Z0-9_, \t]+)$/m.exec(text.slice(0, TOP_CHARS))?.[1].match(/[A-Z][A-Z0-9_]*/g) ?? [];
+const TOP_CHARS = 4_096;
+
+function secretsOfFile(path: string): string[] {
+  try {
+    const file = openSync(path, "r");
+    try {
+      const top = Buffer.alloc(TOP_CHARS);
+      return secretsIn(top.toString("latin1", 0, readSync(file, top)));
+    } finally {
+      closeSync(file);
+    }
+  } catch {
+    return []; // the run says what is wrong with the file
+  }
+}
+
 type Script = { name: string; path: string; everyMin: number };
 type Options = { scripts: Script[] };
 type Data = Required<Omit<PushRequest, "sources">>;
@@ -20,10 +38,19 @@ export function script({ home = homedir(), platform = process.platform, run = ru
   /** Under the signal of a run, which is a new one each time the source is started. So every script then runs at once. */
   const started = new WeakMap<AbortSignal, Map<string, { at: number; problem?: string }>>();
 
-  async function collectOne({ name, path }: Script, { log, signal }: Run): Promise<Data> {
-    const output = await run([path], { limitSec: LIMITS.collectorRunSec, limitBytes: LIMITS.pushBytes, cwd: home, env: { HOME: home }, signal });
+  async function collectOne({ name, path }: Script, { log, signal, secrets, hideKeys }: Run): Promise<Data> {
+    const names = secretsOfFile(path);
+    const missing = names.find((secret) => !Object.hasOwn(secrets, secret));
+    if (missing) throw new Error(`needs a key. Type \`vindu secret set ${missing}\``);
+    const own = Object.fromEntries(names.map((secret) => [secret, secrets[secret]]));
+    // Before the run: a key that is removed during it is in its hands already. Twice, because only what it prints as data counts
+    const [keys, errors] = [hideKeys?.(), hideKeys?.()];
+    const output = await run([path], { limitSec: LIMITS.collectorRunSec, limitBytes: LIMITS.pushBytes, cwd: home, env: { ...own, HOME: home }, signal, hide: errors?.hideInErrors });
     if (output.ended === "not_started") throw new Error("could not be started. The file must be there, start with a line such as #!/bin/sh, and be allowed to run (chmod +x)");
-    return readOutput(output, `script.${name}.`, (line) => signal.aborted || log(`script ${name}: ${line}`));
+    const data = readOutput(output, `script.${name}.`, (line) => signal.aborted || log(`script ${name}: ${errors?.hide(line) ?? line}`)); // again: in one line, a key that was on two is whole
+    keys?.hide(data);
+    if (keys?.leaked.size) throw new Error(`printed the value of ${[...keys.leaked].join(", ")}, which is stored on this machine, so nothing of it is sent`);
+    return data;
   }
 
   return {
@@ -31,6 +58,7 @@ export function script({ home = homedir(), platform = process.platform, run = ru
     everySec: 60, // each script has its own interval on top of this
     onByDefault: false,
     usage: USAGE,
+    secrets: (options?: Options) => (options?.scripts ?? []).flatMap(({ path }) => secretsOfFile(path)),
     options(args, before?: Options): Options {
       if (!args.length && before) return before;
       const text = { type: "string" } as const;

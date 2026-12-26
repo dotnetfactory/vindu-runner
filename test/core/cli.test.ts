@@ -336,6 +336,7 @@ describe("secret set", () => {
     expect(out).not.toContain("made-up");
     expect(state.secrets()).toEqual({ ANALYTICS_KEY: file });
     expect((await vindu(["secret", "set", "EMPTY"], "\n")).code).toBe(1);
+    expect((await vindu(["secret", "set", "LONG"], "x".repeat(30_001))).code).toBe(1);
     expect((await vindu(["secret", "set", "ANALYTICS_KEY", "made-up"])).code).toBe(2);
   });
 
@@ -629,6 +630,48 @@ describe("source remove", () => {
   });
 });
 
+describe("the keys of own scripts", () => {
+  /** With the sources that are really there, and one script that names these keys */
+  function withScript(names: string) {
+    const { home, state } = setup();
+    const path = join(home, "shop.sh");
+    writeFileSync(path, `#!/bin/sh\n# vindu secrets: ${names}\necho "{\\"points\\":[{\\"key\\":\\"a\\",\\"ts\\":$(date +%s),\\"value\\":1}],\\"snapshots\\":[{\\"key\\":\\"b\\",\\"ts\\":$(date +%s),\\"doc\\":{\\"text\\":\\"$SHOP_KEY\\"}}]}"\n`, { mode: 0o755 });
+    state.writeSecrets({ SHOP_KEY: "made-up-shop", STRIPE_KEY: "made-up-stripe", OLD_KEY: "made-up-old" });
+    const real = async (...args: string[]) => {
+      const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../src/cli.ts"), ...args], { env: env(home), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      return { code, out: out + err };
+    };
+    return { path, state, real, turnOn: () => real("source", "on", "script", "--name", "shop", "--path", path, "--every", "5") };
+  }
+
+  test("source remove script deletes its own, never the key of another source that is only off, and names what stays", async () => {
+    const { state, real, turnOn } = withScript("SHOP_KEY STRIPE_KEY");
+    expect((await turnOn()).code).toBe(0);
+    const { code, out } = await real("source", "remove", "script");
+    expect([code, out]).toEqual([0, "SHOP_KEY is deleted from this machine.\nSTRIPE_KEY stays on this machine, because stripe uses it too.\nStill stored on this machine: OLD_KEY. To delete one: vindu secret remove <NAME>\nscript is off.\n"]);
+    expect(Object.keys(state.secrets())).toEqual(["STRIPE_KEY", "OLD_KEY"]);
+  });
+
+  test("when the file is gone, the key stays, and it says so. One command deletes one key", async () => {
+    const { path, state, real, turnOn } = withScript("SHOP_KEY");
+    await turnOn();
+    rmSync(path);
+    expect((await real("source", "remove", "script")).out).toContain("Still stored on this machine: SHOP_KEY, OLD_KEY.");
+    expect(await real("secret", "remove", "SHOP_KEY")).toEqual({ code: 0, out: "SHOP_KEY is deleted from this machine.\n" });
+    expect(Object.keys(state.secrets())).toEqual(["STRIPE_KEY", "OLD_KEY"]);
+    for (const name of ["SHOP_KEY", "__proto__", "toString"]) expect(await real("secret", "remove", name)).toEqual({ code: 1, out: "No key with this name is stored on this machine.\n" });
+  });
+
+  test("the preview shows nothing of a script that prints its key, as the service would not send it", async () => {
+    const { real, turnOn } = withScript("SHOP_KEY");
+    await turnOn();
+    const { code, out } = await real("preview", "script");
+    expect([code, out]).toEqual([1, expect.stringContaining('The script "shop" printed the value of SHOP_KEY, which is stored on this machine, so nothing of it is sent.')]);
+    for (const no of ["script.shop.a", "made-up-shop", "Careful"]) expect(out).not.toContain(no);
+  });
+});
+
 describe("uninstall", () => {
   test("asks first, and does nothing without a yes", async () => {
     const { vindu, paired, state } = setup();
@@ -786,13 +829,22 @@ test("--version and help", async () => {
   const { vindu } = setup();
   expect(await vindu(["--version"])).toEqual({ code: 0, out: `${RUNNER_VERSION}\n` });
   const help = await vindu([]);
-  for (const command of ["pair", "preview", "status", "source on", "source off", "source remove", "content on", "secret set", "guide", "keys", "draft", "finish", "uninstall"]) expect(help.out).toContain(`vindu ${command}`);
+  for (const command of ["pair", "preview", "status", "source on", "source off", "source remove", "content on", "secret set", "secret remove", "guide", "keys", "draft", "finish", "uninstall"]) expect(help.out).toContain(`vindu ${command}`);
   expect(help.out).not.toContain("vindu run");
 });
 
 test("the help speaks of text only when a source of this version has some", async () => {
   const help = Bun.spawnSync([process.execPath, join(import.meta.dir, "../../src/cli.ts")], { env: env(newHome()) }).stdout.toString();
   expect(help.includes("vindu content")).toBe(builtIn.some(({ hasContent }) => hasContent));
+});
+
+test("commands at the same moment do not undo each other", async () => {
+  const { vindu, state, paired } = setup();
+  paired();
+  const names = Array.from({ length: 8 }, (_, i) => `KEY_${i}`);
+  await Promise.all([...names.map((name) => vindu(["secret", "set", name], "made-up")), vindu(["source", "on", "stripe"]), vindu(["source", "off", "git"]), vindu(["source", "off", "machine"])]);
+  expect(Object.keys(state.secrets()).sort()).toEqual(names);
+  expect(Object.entries(state.config().sources).map(([name, { on }]) => `${name} ${on}`).sort()).toEqual(["ai_tools true", "git false", "machine false", "stripe true"]);
 });
 
 test("the help and the status speak of collectors and actions only when this version can run them", async () => {
