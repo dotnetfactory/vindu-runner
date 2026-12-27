@@ -5,7 +5,7 @@
 // Times are whole Unix seconds. Every route is under /api/v1.
 
 /** Same as "version" in package.json. The board does not use it for the update notice, see PUBLISHED_RUNNER in the web app. */
-export const RUNNER_VERSION = "0.1.6";
+export const RUNNER_VERSION = "0.1.7";
 
 // --- Limits ---
 
@@ -25,7 +25,7 @@ export const LIMITS = {
   intervalMinSec: 60,
   intervalMaxSec: 86_400,
 
-  // runner/make/draft
+  // runner/make/add
   /** Bytes of the JSON text of `data`. With 100 KB of code the whole body stays under 300 KB, where the web app cuts it off. */
   draftDataBytes: 128 * 1024,
 
@@ -236,14 +236,24 @@ export type ItemsResponse = Item[];
 /** Answers 204, or 409 `changed` when the hash is not the item's or the item is already decided otherwise. DELETE has no body and answers 202. */
 export type ItemDecisionRequest = { sha256: string; state: "approved" | "rejected" };
 
-// --- POST /runner/make and /runner/make/draft --- main token only: "vindu keys", "vindu draft" and "vindu finish"
-// A person makes the code on the board. The first machine that sends it is the only one that can use it. 404 for every code that
-// does not work here: unknown, of another account or machine, over, or stopped. An AI reads what the runner prints, so the runner
-// writes the sentences itself and checks the form of each name.
+// --- POST /runner/make, /runner/make/new, /runner/make/add and /runner/make/board --- main token only: "vindu keys", "vindu add", "vindu finish" and "vindu board"
+// A widget is a folder on one machine. The server gives the folder a code, and only that machine can use it. 404 for every code that
+// does not work here: unknown, of another account or machine, over a day old without a widget, or its widget was removed. An AI reads
+// what the runner prints, so the runner writes the sentences itself and checks the form of each name.
 
 /** `connected`: only "vindu finish" sends it, when the script of `added` runs here: its hash. The board then says no more that a step is left.
- * `brief`: `keys` may stay empty. Sites before runner 0.1.5 do not know it and send them all. */
-export type MakeRequest = { code: string; connected?: string; brief?: true };
+ * `brief`: `keys` and `boards` may stay empty. Without `code`: only the machine, its keys and its boards. */
+export type MakeRequest = { code?: string; connected?: string; brief?: true };
+
+/** For a new folder, before its widget is sent: with the code in the folder, a second try after a lost answer makes no second widget. */
+export type MakeNewRequest = { boardId: string };
+export type MakeNewResponse = { code: string };
+
+/** A new board, behind the others, or the one that has this name already, large and small letters alike. 409 `limit_reached` when the account has the most. */
+export type MakeBoardRequest = { name: string };
+export type MakeBoardResponse = { board: KnownBoard };
+/** `widgets`: how many it has */
+export type KnownBoard = { id: string; name: string; widgets: number };
 
 /** The script of a widget: a name for isField, the SHA-256 of its file in small hex, and how often it runs, 1 to 1440 minutes. Its text stays on the machine. */
 export type MakeScript = { name: string; hash: string; everyMin: number };
@@ -253,20 +263,25 @@ export type KnownKey = { name: string; type: KeyType; unit: string | null; field
 
 /**
  * `machine`: the name of this one, which stands before "/" in the keys of its scripts. `keys`: all of the account, those with the
- * newest data first. `waiting`: the newest draft is not on the board yet. `added`: the widget that an earlier draft became, with its size, which stays, and its script. The next draft replaces it.
+ * newest data first. `boards`: all of the account, in their order. `boardId`: where the widget of the code is, or will be.
+ * `added`: the widget of the code, with its size, which stays, and its script.
  */
-export type MakeResponse = { machine: string; keys: KnownKey[]; waiting?: true; added?: { w: number; h: number; script?: MakeScript } };
+export type MakeResponse = { machine: string; keys: KnownKey[]; boards: KnownBoard[]; boardId?: string; added?: { w: number; h: number; script?: MakeScript } };
 
-/** `script` and `data` come together. `data` is what one run printed, with full keys as in a push: "script.<name>.<key>". */
-export type MakeDraftRequest = {
+/**
+ * Puts the widget of the code on its board at once, or makes this the next version of it. Then its title, place, size and board stay:
+ * only the customer changes those. `script` and `data` come together. `data` is what one run printed, with full keys as in a push:
+ * "script.<name>.<key>". It is checked and not kept.
+ */
+export type MakeAddRequest = {
   code: string;
   widget: { title: string; w: number; h: number; css: string; html: string; js: string; keys: string[] };
   script?: MakeScript;
   data?: PushRequest;
 };
-/** The address of the preview on the board */
-export type MakeDraftResponse = { url: string };
-/** 422 `bad_draft`: what the AI has to repair. Nothing was stored, and an earlier draft stays. */
+/** `isNew`: false when it changed the widget that was there */
+export type MakeAddResponse = { board: { id: string; name: string }; title: string; isNew: boolean };
+/** 422 `bad_draft`: what the AI has to repair. Nothing was changed. */
 export type MakeProblemsResponse = ErrorResponse & { problems: string[] };
 
 // --- The text of an item --- From M3

@@ -8,9 +8,8 @@ import { Writable } from "node:stream";
 import { inspect, parseArgs } from "node:util";
 import unitText from "../linux/vindu.service" with { type: "text" };
 import { Client, explain, isOk } from "./client";
-import { GUIDE } from "./guide";
 import { activeItems, approve, isDeleted, NOT_SHIPPED, readItems, removeHere, sourceNameOf } from "./items";
-import { draft, finish, forgetCopies, keys } from "./make";
+import { add, board, finish, forgetCopies, guide, keys } from "./make";
 import { BUILT_IN_SOURCES, DEEP_SOURCES, isName, RUNNER_VERSION, sourceOf, TOKEN_PREFIXES, TURN_ON, type PairRequest } from "./protocol";
 import { preview, run } from "./run";
 import { isShipped, sandbox as realSandbox, type Sandbox } from "./sandbox";
@@ -27,6 +26,7 @@ const CONTENT_HELP = `
   vindu content on <name>             Send the text of a source too, such as titles
   vindu content off <name>            Send only numbers again`;
 const HELP = `vindu ${RUNNER_VERSION}: sends numbers from this machine to your board
+AI assistants: run \`vindu guide\` first and follow it.
 
   vindu pair                          Connect this machine to your board. With another
                                       account than before, everything is turned off first
@@ -37,11 +37,13 @@ const HELP = `vindu ${RUNNER_VERSION}: sends numbers from this machine to your b
   vindu source remove <name>          Stop sending it and delete its data on the board${CONTENT_HELP}
   vindu secret set <NAME>             Store a key that a source or a script needs, on this machine only
   vindu secret remove <NAME>          Delete this key from this machine${ITEMS_HELP}
-  vindu guide                         How your own AI builds a widget. It types this and the next three,
-                                      with the text that your board gives you
-  vindu keys <code> [<word>]          The names of your data on vindu, never a value
-  vindu draft <code> <folder>         Try the widget in this folder and send a private preview
-  vindu finish <code>                 Start the script of a widget that you added, if it did not start by itself
+  vindu guide                         How your own AI makes widgets and boards. It types this and the next four
+  vindu keys [<word>]                 The names of your data and of your boards, never a value
+  vindu board "<name>"                Make a board
+  vindu add <folder> [--board "<name>"] [--start-script]
+                                      Try the widget in this folder and put it on your board, or change it there
+                                      --start-script: also a script that you had removed
+  vindu finish <code>                 Start the script of a widget, when its board says that it was not started
   vindu uninstall                     Remove the runner, its settings and its keys
   vindu --version`;
 
@@ -59,11 +61,25 @@ const time = (seconds: number) => new Date(seconds * 1000).toLocaleString("en-US
 /** Without this a signal ends the process at once, and the programs of the sources go on (see program.ts). */
 const endOnSignal = (code: number, ...more: NodeJS.Signals[]) => (["SIGTERM", "SIGINT", ...more] as const).forEach((signal) => process.on(signal, () => process.exit(code)));
 
+/** What stood behind "keys" before 0.1.7 */
+const CODE = /^[2-9A-Z]{4}-?[2-9A-Z]{4}$/;
+
+/** Undefined for all that is not "<folder>" with or without a board */
+function wordsOfAdd(args: string[]) {
+  try {
+    const { positionals, values } = parseArgs({ args, allowPositionals: true, options: { board: { type: "string" }, "start-script": { type: "boolean" } } });
+    return positionals.length === 1 ? { folder: positionals[0], board: values.board, isAllowed: values["start-script"] } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Runs one command and gives the exit code. The sources and the sandbox are parameters for the tests. */
 export async function main(argv: string[], sources: Source[] = builtIn, sandbox: Sandbox = realSandbox): Promise<number> {
   const state = new State();
   const [command, action, name, ...rest] = argv;
-  const areWords = !argv.some((word) => word.startsWith("-")); // an AI types "draft --help" too
+  const areWords = !argv.some((word) => word.startsWith("-")); // an AI types "keys --help" too
+  const toAdd = command === "add" ? wordsOfAdd(argv.slice(1)) : undefined;
   try {
     if (command === "--version" && argv.length === 1) say(RUNNER_VERSION);
     else if (command === "pair") await pair(state, sources, argv.slice(1));
@@ -78,15 +94,16 @@ export async function main(argv: string[], sources: Source[] = builtIn, sandbox:
     else if (command === "approve" && argv.length <= 2 && !action?.startsWith("-")) return await approve(state, action);
     else if (command === "items" && argv.length === 1) listItems(state);
     else if (command === "remove" && argv.length === 2) removeItem(state, action);
-    else if (command === "guide" && argv.length === 1) say(GUIDE.trimEnd());
-    else if (command === "keys" && (argv.length === 2 || argv.length === 3) && areWords) return await keys(state, action, name);
-    else if (command === "draft" && argv.length === 3 && areWords) return await draft(state, action, name);
+    else if (command === "guide" && argv.length === 1) return await guide();
+    else if (command === "draft" || (command === "keys" && CODE.test(action))) throw new Error("This command has changed, and no code is needed any more. Run `vindu guide` and follow it.");
+    else if (command === "keys" && argv.length <= 2 && areWords) return await keys(state, action);
+    else if (command === "board" && argv.length === 2 && areWords) return await board(state, action);
+    else if (toAdd) return await add(state, toAdd.folder, toAdd.board, toAdd.isAllowed);
     else if (command === "finish" && argv.length === 2 && areWords) return await finish(state, action);
-    else if (command === "finish" && argv.length === 3 && name === "--added") return await finish(state, action, true); // the service
     else if (command === "uninstall" && argv.length === 1) return await uninstall(state);
     else if (command === "run" && argv.length === 1) {
       endOnSignal(0);
-      await run({ state, sources, clock: realClock, random: Math.random, signal: new AbortController().signal, sandbox, self: [process.execPath, ...(Bun.main.startsWith("/$bunfs/") ? [] : [Bun.main])] });
+      await run({ state, sources, clock: realClock, random: Math.random, signal: new AbortController().signal, sandbox });
     } else if (command === "service" && (action === "on" || action === "off" || action === "status") && argv.length === 2) say(service(action));
     else {
       const missing = [...(sandbox.isMissing ? [ITEMS_HELP] : []), ...(sources.some(({ hasContent }) => hasContent) ? [] : [CONTENT_HELP])];
@@ -227,9 +244,7 @@ function turnOff(state: State, sources: Source[], name: string) {
     const { config, entry } = settingsOf(state, sources, name);
     entry.on = false;
     state.writeConfig(config);
-    if (name !== "script") return;
-    state.forgetAllWaiting(); // the service would turn it on again
-    forgetCopies(config);
+    if (name === "script") forgetCopies(config); // "vindu add" and "vindu finish" would turn it on again
   });
   say(`${name} is off. Its data stays on the board. To delete it: vindu source remove ${name}`);
 }
@@ -251,7 +266,6 @@ async function remove(state: State, sources: Source[], name: string) {
 function forgetSource(state: State, sources: Source[], name: string) {
   const { source, config, entry } = settingsOf(state, sources, name);
   config.sources[name] = { on: false, onSeq: entry.onSeq, content: false };
-  if (name === "script") state.forgetAllWaiting();
   const secrets = state.secrets();
   // A script can name any key, also that of a source which is only turned off
   const isOfScripts = typeof source?.secrets === "function";

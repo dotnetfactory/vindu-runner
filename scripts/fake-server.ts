@@ -2,7 +2,7 @@
 // In a test: new FakeServer(), then fetch() directly or listen(). As a program: bun scripts/fake-server.ts <port> [log file]
 // As a program it confirms each pairing by itself and writes one JSON line per request, to the log file or the screen.
 import { appendFileSync } from "node:fs";
-import { LIMITS, maySend, sourceOf, TOKEN_PREFIXES, type Command, type Item, type ItemDecisionRequest, type MakeDraftRequest, type MakeRequest, type MakeResponse, type NextRequest, type PushRequest, type PushResponse, type ResultRequest, type Sender } from "../src/protocol";
+import { LIMITS, maySend, sourceOf, TOKEN_PREFIXES, type Command, type Item, type ItemDecisionRequest, type KnownBoard, type KnownKey, type MakeAddRequest, type MakeAddResponse, type MakeBoardRequest, type MakeBoardResponse, type MakeNewRequest, type MakeNewResponse, type MakeRequest, type MakeResponse, type NextRequest, type PushRequest, type PushResponse, type ResultRequest, type Sender } from "../src/protocol";
 import { realClock, type Clock } from "../src/schedule";
 
 export const FAKE = {
@@ -28,8 +28,10 @@ export class FakeServer {
   expiresInSec = 600;
   /** Those that wait or are approved. A test puts them in. */
   items: Item[] = [];
-  /** The code of the one chat that there is, and what its machine may know. A draft waits then: a test moves it to `added`. */
-  make?: { code: string } & MakeResponse;
+  keys: KnownKey[] = [];
+  boards: KnownBoard[] = [{ id: "board-1", name: "Home", widgets: 0 }];
+  /** The folders of this machine, by code without its dash. A test deletes one, as the customer does who removes its widget. */
+  readonly makes = new Map<string, { boardId: string; title?: string } & Pick<MakeResponse, "added">>();
   private commands: Command[] = [];
   /** The ids of the commands that may not start any more. */
   private started = new Set<string>();
@@ -90,7 +92,9 @@ export class FakeServer {
     if (path === "/runner/next") return this.next(recorded.body);
     if (path === "/runner/result") return this.result(recorded.body);
     if (path === "/runner/make") return this.look(recorded.body);
-    if (path === "/runner/make/draft") return this.draft(recorded.body, url.origin);
+    if (path === "/runner/make/new") return this.newMake(recorded.body);
+    if (path === "/runner/make/add") return this.add(recorded.body);
+    if (path === "/runner/make/board") return this.board(recorded.body);
     if (path === "/runner/items") return Response.json(this.items);
     if (request.method === "POST" && path.startsWith("/runner/items/")) return this.decide(path.split("/")[3], recorded.body);
     if (request.method === "DELETE" && path.startsWith(`/sources/${FAKE.name}/`)) return this.remove(path.split("/")[3], Number(url.searchParams.get("onSeq")));
@@ -137,16 +141,36 @@ export class FakeServer {
     return new Response(null, { status: 204 });
   }
 
-  private look({ code }: MakeRequest): Response {
-    if (this.make?.code.replace("-", "") !== code.replace("-", "")) return error(404, "not_found");
-    const { code: _, ...known } = this.make;
-    return Response.json(known);
+  private look({ code, brief }: MakeRequest): Response {
+    const make = code === undefined ? undefined : this.makes.get(bare(code));
+    if (code !== undefined && !make) return error(404, "not_found");
+    return Response.json({ machine: FAKE.name, keys: brief ? [] : this.keys, boards: brief && code !== undefined ? [] : this.boards, boardId: make?.boardId, added: make?.added } satisfies MakeResponse);
   }
 
-  private draft({ code }: MakeDraftRequest, origin: string): Response {
-    if (this.make?.code !== code) return error(404, "not_found");
-    this.make.waiting = true;
-    return Response.json({ url: `${origin}/dashboard/boards/board-1?ask=new&make=make-1` });
+  /** The codes are AAAA-2222, AAAA-2223 and so on to AAAA-222Z, with the characters that a real one has */
+  private newMake({ boardId }: MakeNewRequest): Response {
+    if (!this.boards.some(({ id }) => id === boardId)) return error(404, "not_found");
+    const code = `AAAA-222${"23456789ABCDEFGHJKLMNPQRSTUVWXYZ"[this.to("/runner/make/new").length - 1]}`;
+    this.makes.set(bare(code), { boardId });
+    return Response.json({ code } satisfies MakeNewResponse, { status: 201 });
+  }
+
+  private add({ code, widget: { title, w, h }, script }: MakeAddRequest): Response {
+    const make = this.makes.get(bare(code));
+    if (!make) return error(404, "not_found");
+    const isNew = !make.added;
+    const board = this.boards.find(({ id }) => id === make.boardId)!;
+    if (isNew) board.widgets++;
+    make.title ??= title;
+    make.added = { w: make.added?.w ?? w, h: make.added?.h ?? h, script };
+    return Response.json({ board: { id: board.id, name: board.name }, title: make.title, isNew } satisfies MakeAddResponse);
+  }
+
+  private board({ name }: MakeBoardRequest): Response {
+    const there = this.boards.find((board) => board.name.toLowerCase() === name.trim().toLowerCase());
+    const board = there ?? { id: `board-${this.boards.length + 1}`, name: name.trim(), widgets: 0 };
+    if (!there) this.boards.push(board);
+    return Response.json({ board } satisfies MakeBoardResponse, { status: there ? 200 : 201 });
   }
 
   private decide(id: string, { sha256, state }: ItemDecisionRequest): Response {
@@ -172,6 +196,8 @@ export class FakeServer {
     this.known.clear();
   }
 }
+
+const bare = (code: string) => code.toUpperCase().replace("-", "");
 
 const error = (status: number, code: string) => Response.json({ error: "Refused by the fake server", code }, { status });
 

@@ -31,9 +31,6 @@ export type Secrets = Record<string, string>;
  */
 export type ItemRecord = { account: string; id: string; kind: ItemKind; name: string; sha256: string; approvedAt: number; state: "approved" | "removed" };
 
-/** The scripts of a chat that wait for "Add to board", by their SHA-256, the newest last. A command writes it and the service deletes it, one at a time (see alone). `at`: the last draft. */
-export type WaitingScripts = { code: string; hashes: string[]; account: string; at: number };
-
 /** What the service knows about one source, or about one collector under the first part of its keys. */
 export type SourceRun = {
   /** The start of the last run, good or bad. */
@@ -166,46 +163,6 @@ export class State {
 
   /** All of them, also what lies there damaged. */
   forgetItems = () => rmSync(join(this.dir, "items"), { recursive: true, force: true });
-
-  /** One for each chat. A damaged one is left out. */
-  waitingScripts(): WaitingScripts[] {
-    const dir = join(this.dir, "chats");
-    return (existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")) : []).flatMap((name) => {
-      try {
-        const waiting: WaitingScripts = this.read(`chats/${name}`);
-        return `${waiting.code}.json` === name && Array.isArray(waiting.hashes) ? waiting : [];
-      } catch {
-        return [];
-      }
-    });
-  }
-
-  private waitingOf = (code: string) => this.waitingScripts().find((one) => one.code === code);
-  addWaiting({ code, hash, account, at }: Omit<WaitingScripts, "hashes"> & { hash: string }) {
-    this.alone(() => {
-      const before = this.waitingOf(code);
-      const others = before?.account === account ? before.hashes.filter((one) => one !== hash) : [];
-      this.write(`chats/${code}.json`, { code, hashes: [...others, hash], account, at } satisfies WaitingScripts);
-    });
-  }
-  /** `hash`: only the drafts up to this one, because he can still add a newer one. Without it all, unless a newer one came since. */
-  forgetWaiting({ code, at }: WaitingScripts, hash?: string) {
-    if (this.waitingOf(code)) this.alone(() => { // "vindu uninstall" can have taken the folder away
-      const now = this.waitingOf(code);
-      if (!now || (!hash && now.at !== at)) return;
-      const newer = hash ? now.hashes.slice(now.hashes.indexOf(hash) + 1) : [];
-      if (newer.length) this.write(`chats/${code}.json`, { ...now, hashes: newer });
-      else rmSync(join(this.dir, `chats/${code}.json`), { force: true });
-    });
-  }
-  /** For a "vindu draft" that tries a script. Says later if "vindu source off script" was typed since, which takes all of this folder away. */
-  isTrying(): () => boolean {
-    const name = `chats/trying-${process.pid}`;
-    this.alone(() => this.write(name, {}));
-    process.on("exit", () => rmSync(join(this.dir, name), { force: true }));
-    return () => existsSync(join(this.dir, name));
-  }
-  forgetAllWaiting = () => this.alone(() => rmSync(join(this.dir, "chats"), { recursive: true, force: true }));
 
   /**
    * The newest "vindu pair" counts, because an older one can go on in a window that nobody sees any more. Says later which one

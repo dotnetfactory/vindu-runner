@@ -3,7 +3,7 @@ import { runAction } from "./actions";
 import { Client, explain, isOk, Waits, type Answer, type Fetch } from "./client";
 import { collectorSource } from "./collectors";
 import { readItems, type LocalItem } from "./items";
-import { LIMITS, RUNNER_VERSION, sourceOf, type Command, type MakeRequest, type PushResponse, type SourceState } from "./protocol";
+import { LIMITS, RUNNER_VERSION, sourceOf, type Command, type PushResponse, type SourceState } from "./protocol";
 import { fits, Queue, type Batch } from "./queue";
 import type { Sandbox } from "./sandbox";
 import { repeat, type Clock } from "./schedule";
@@ -17,17 +17,10 @@ const SETTINGS_MS = 2_000;
 const GATHER_MS = 2_000;
 /** Between two calls of runner/next, so an answer that comes at once cannot make a tight loop. */
 const NEXT_MS = 1_000;
-/** Is a draft with a script added? Asked often in its first hour, while somebody looks at the board. */
-const ADDED_MS = 5_000;
-const ADDED_LATER_SEC = 30;
-/** The day of a code, and one more after "Add to board" */
-export const CHAT_SEC = 2 * 24 * 60 * 60;
-const FINISH_TRIES = 3;
-const FINISH_SEC = 180;
 /** So many calls in a row ended early by the server mean that another runner uses the same token. */
 const CUT_SHORT = 3;
 
-export type Parts = { state: State; sources: Source[]; clock: Clock; random: () => number; fetch?: Fetch; notify?: Notify; signal: AbortSignal; sandbox: Sandbox; program?: RunProgram; /** The command that starts this program again */ self?: string[] };
+export type Parts = { state: State; sources: Source[]; clock: Clock; random: () => number; fetch?: Fetch; notify?: Notify; signal: AbortSignal; sandbox: Sandbox; program?: RunProgram };
 
 /** Runs until the signal ends. Before pairing, and after the machine was removed, it only watches the settings. */
 export async function run(parts: Parts): Promise<void> {
@@ -49,7 +42,7 @@ export async function run(parts: Parts): Promise<void> {
 type Paired = Config & { device: NonNullable<Config["device"]> };
 
 /** One pairing, until the machine is removed (gives true), paired again or uninstalled. */
-async function connected({ state, sources, clock, random, fetch, notify = notifier(), signal, sandbox, program = runProgram, self = [] }: Parts, config: Paired, token: string, last: RunState, checked: Promise<string | undefined>) {
+async function connected({ state, sources, clock, random, fetch, notify = notifier(), signal, sandbox, program = runProgram }: Parts, config: Paired, token: string, last: RunState, checked: Promise<string | undefined>) {
   const { id } = config.device;
   const account = accountOf(config)!;
   const client = new Client(config.server, clock, fetch);
@@ -243,56 +236,6 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
     }
   }
 
-  // --- Scripts of a chat with the customer's own AI ---
-
-  /**
-   * The press on "Add to board" is his yes, so nothing is left for him to do. Only a script that waits on this machine with the
-   * hash of the added one: the server cannot name another. "vindu finish" does the work, because only a command writes the settings.
-   */
-  async function startAdded() {
-    /** By the code: when the board was asked last, how often the script `hash` failed to start, and that it runs while a newer draft waits */
-    const tried = new Map<string, { at: number; hash?: string; tries: number; isOn?: boolean }>();
-    const waits = new Waits(random);
-    let wait = ADDED_MS;
-    while (!over.signal.aborted) {
-      await clock.sleep(wait, over.signal);
-      wait = ADDED_MS;
-      for (const waiting of quietly(() => state.waitingScripts()) ?? []) {
-        if (over.signal.aborted) return;
-        const { code, hashes } = waiting;
-        const forget = (hash?: string) => {
-          tried.delete(code);
-          quietly(() => state.forgetWaiting(waiting, hash));
-        };
-        const since = (at: number) => Math.abs(seconds() - at); // the clock may have been wrong
-        const last = tried.get(code) ?? { at: 0, tries: 0 };
-        if (waiting.account !== account || since(waiting.at) > CHAT_SEC) { forget(); continue; }
-        if ((last.tries || since(waiting.at) > 3600) && since(last.at) < ADDED_LATER_SEC) continue;
-        tried.set(code, { ...last, at: seconds() });
-        const answer = await client.call("POST", "/runner/make", { token, body: { code, brief: true } satisfies MakeRequest, signal: over.signal });
-        // Stopped, over, or its widget is gone. A 404 without this code can come from a proxy
-        if (answer.status === 404 && answer.body?.code === "not_found") forget();
-        else if (!isOk(answer)) {
-          wait = Math.max(ADDED_MS, waits.next(answer) * 1000);
-          break;
-        }
-        waits.reset();
-        const hash = answer.body?.added?.script?.hash;
-        const isWaiting = !!answer.body?.waiting;
-        if (!hashes.includes(hash) || (isWaiting && last.isOn && last.hash === hash)) continue;
-        // It looks itself if the script still waits: he can turn his scripts off at any moment, also during that call
-        const { code: exit, out, err } = await program([...self, "finish", code, "--added"], { limitSec: FINISH_SEC, signal: over.signal, isOurs: true });
-        if (over.signal.aborted) return;
-        const tries = last.hash === hash ? last.tries + 1 : 1;
-        // The newer draft can have the same script, and the board wants to hear of it again when that one is added
-        const isOn = exit === 0 && isWaiting;
-        tried.set(code, { at: seconds(), hash, tries: isOn ? 0 : tries, isOn });
-        if (exit !== 0) log(`A script that was added is not started: ${hideKeys(state).hide((out + err).replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim()).slice(0, 500)}`);
-        if ((exit === 0 && !isWaiting) || tries >= FINISH_TRIES) forget(hash);
-      }
-    }
-  }
-
   // --- The open call ---
 
   async function next() {
@@ -358,7 +301,7 @@ async function connected({ state, sources, clock, random, fetch, notify = notifi
     settingsText = "";
     readSettings();
   });
-  await Promise.all([watchSettings(), push(), next(), startAdded(), repeat(60, clock, over.signal, giveNotice)]);
+  await Promise.all([watchSettings(), push(), next(), repeat(60, clock, over.signal, giveNotice)]);
   signal.removeEventListener("abort", end);
   return now.removed;
 }

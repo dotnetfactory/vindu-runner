@@ -27,6 +27,7 @@ runner/.github/workflows/build.yml
 runner/.gitignore
 runner/LICENSE
 runner/README.md
+runner/SKILL.md
 runner/bun.lock
 runner/docs/permissions.md
 runner/install.sh
@@ -44,6 +45,7 @@ runner/scripts/export-public.sh
 runner/scripts/fake-server.ts
 runner/scripts/public-files.txt
 runner/scripts/release.sh
+runner/scripts/write-skill.ts
 runner/src/actions.ts
 runner/src/cli.ts
 runner/src/client.ts
@@ -95,7 +97,9 @@ runner/test/linux/install.test.ts
 runner/test/linux/run.sh
 runner/test/macos/bundle.test.ts
 runner/test/macos/run.sh
+runner/test/make/guide.test.ts
 runner/test/make/make.test.ts
+runner/test/make/skill.test.ts
 runner/test/personal/commands.test.ts
 runner/test/protocol.test.ts
 runner/test/release/export.ts

@@ -8,9 +8,9 @@ export type Output = { ended: "exit" | "time" | "size" | "memory" | "not_started
 /**
  * `keepEnd`: a longer output does not end the program, only its last part of about `limitBytes` is kept. `limitMemory` is for
  * the program and what it has started together, looked at once a second. `hide` takes the keys out of the error output before it
- * is cut, because nothing finds half a key. `isOurs`: it is vindu itself, which ends what it has started when it is asked to end.
+ * is cut, because nothing finds half a key.
  */
-export type Limits = { limitSec?: number; limitBytes?: number; keepEnd?: boolean; limitMemory?: number; env?: Record<string, string | undefined>; cwd?: string; signal?: AbortSignal; hide?: (text: string) => string; isOurs?: boolean };
+export type Limits = { limitSec?: number; limitBytes?: number; keepEnd?: boolean; limitMemory?: number; env?: Record<string, string | undefined>; cwd?: string; signal?: AbortSignal; hide?: (text: string) => string };
 /** A parameter of each source, so tests can answer instead of a real program. */
 export type RunProgram = typeof runProgram;
 
@@ -20,12 +20,12 @@ const KEPT_CHARS = 100_000;
 const TOO_LONG = `(one line of more than ${ERROR_CHARS} characters, left out)`;
 
 /** The process groups that run now. Nothing else would end them when this program ends. */
-const groups = new Map<number, NodeJS.Signals>();
-process.on("exit", () => groups.forEach((signal, group) => kill(group, signal)));
+const groups = new Set<number>();
+process.on("exit", () => groups.forEach(kill));
 
-function kill(group: number, signal: NodeJS.Signals = "SIGKILL") {
+function kill(group: number) {
   try {
-    process.kill(-group, signal);
+    process.kill(-group, "SIGKILL");
   } catch {} // already gone
 }
 
@@ -40,7 +40,7 @@ async function memoryOf(group: number): Promise<number> {
   }
 }
 
-export async function runProgram(command: string[], { limitSec = 20, limitBytes = 16 * 1024 * 1024, keepEnd = false, limitMemory, env, cwd, signal, hide = (text) => text, isOurs }: Limits = {}): Promise<Output> {
+export async function runProgram(command: string[], { limitSec = 20, limitBytes = 16 * 1024 * 1024, keepEnd = false, limitMemory, env, cwd, signal, hide = (text) => text }: Limits = {}): Promise<Output> {
   let ended: Output["ended"] = "exit";
   let child;
   try {
@@ -50,12 +50,11 @@ export async function runProgram(command: string[], { limitSec = 20, limitBytes 
     return { ended: "not_started", code: null, out: "", err: "" };
   }
   const { pid } = child;
-  const last = isOurs ? "SIGTERM" : "SIGKILL";
-  groups.set(pid, last);
+  groups.add(pid);
   const givenUp = Promise.withResolvers<void>();
   const stop = (why: Output["ended"]) => {
     if (ended === "exit") ended = why;
-    kill(pid, last);
+    kill(pid);
     // A program that left the group can keep the output open for ever.
     setTimeout(givenUp.resolve, 1_000);
   };

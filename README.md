@@ -2,7 +2,7 @@
 
 The runner is the small program behind [vindu](https://www.vindu.day). It runs on your Macs and Linux machines, reads the numbers you turn on, and sends them to your board. You need a vindu account to use it, but not to [see what it would send](#see-it-before-you-connect).
 
-This repository is a copy of the runner's folder in vindu's own repository. Each release is one commit.
+This repository is a copy of the runner's folder in vindu's own repository. Each release is one commit. Between two releases only [`SKILL.md`](SKILL.md), the page for AI programs, and what it is made from can change.
 
 ## Install
 
@@ -26,6 +26,14 @@ It works on:
 - **Linux with systemd**, x64 and arm64. Tested on Ubuntu 24.04 on arm64. Not tested: x64 and other Linux systems.
 
 If the shell does not find `vindu`, add the line that the installer prints to the settings file of your shell and open a new terminal. Until then type `~/.local/bin/vindu` in its place.
+
+## Use it from your AI program
+
+Open Claude Code, Codex, Antigravity or another AI program that can run commands, on a machine that is connected to vindu, and say what you want to see:
+
+> Use vindu to create a widget that shows my open pull requests.
+
+There is nothing to install in the AI program, and no code to copy. It types `vindu guide`, which prints [`SKILL.md`](SKILL.md): how to make widgets and boards. Then it asks what is missing, such as which board, and does the rest. Ask for more, or for a change, in the same chat or weeks later in another one. [What it does on your machine, and what to know before](#build-a-widget-with-your-own-ai).
 
 ## What it reads
 
@@ -51,11 +59,11 @@ Nothing you turned on for one account goes to another. When you connect the mach
 
 ## What it sends
 
-The runner calls only `www.vindu.day`, and the provider of a source you turned on. Nothing connects to your machine from outside.
+The runner calls only `www.vindu.day`, the provider of a source you turned on, and GitHub when somebody types `vindu guide`. Nothing connects to your machine from outside.
 
 - **When you connect:** the name of the computer, its system and processor type, and the version of the runner.
 - **While it runs:** which sources are on and how they are doing, and the results of these sources: numbers, and short texts that belong to them. The texts are the names of services, repositories, workflows and products.
-- **When your own AI [builds a widget](#build-a-widget-with-your-own-ai):** the files of the widget and, if it has a script, what one run of the script printed. vindu answers with the names of your data. The text of the script stays on your machine.
+- **When your own AI [builds a widget](#build-a-widget-with-your-own-ai):** the files of the widget and, if it has a script, what one run of the script printed. vindu answers with the names of your data and of your boards. The text of the script stays on your machine.
 - **Not sent:** your keys, the text of your AI sessions, commit messages, and the paths of the folders and files you named. The name of a repository's own folder is sent, because it is the name of the repository on your board.
 - **From your own program:** everything it prints as data goes to the board, texts too. Its error output stays on your machine.
 
@@ -75,25 +83,30 @@ It calls nothing at vindu, stores nothing and changes no setting. The data comes
 
 ## Build a widget with your own AI
 
-Your own Claude Code or Codex can build a widget with you in a chat. It uses no credits of vindu. Press "Use my own AI" on your board, open Claude Code or Codex on this machine and paste the text that the board gives you. The code in it works for one day and on one machine. The AI then runs these commands itself:
+Your own AI program can build widgets, change them and make boards. [How to ask it](#use-it-from-your-ai-program). It uses no credits of vindu. It runs these commands itself:
 
-- `vindu guide` prints how a widget is built. It is part of the runner and calls nobody.
-- `vindu keys <code>` prints the names of all your data on vindu, with their units and fields. It never prints a value.
-- `vindu draft <code> <folder>` checks the widget in this folder and sends it to your board as a private preview. Only you can add it, with "Add to board".
-- `vindu finish <code>` starts the script of a widget that you added. You need it only if the script did not start by itself.
+- `vindu guide` prints the newest [`SKILL.md`](SKILL.md) of this repository, which says how a widget is built. It reads it from raw.githubusercontent.com and sends nothing of yours. Without a connection it says so and prints no guide.
+- `vindu keys` prints the names of all your data on vindu, with their units and fields, and the names of your boards. It never prints a value.
+- `vindu board "<name>"` makes a board, or says that it is there already.
+- `vindu add <folder> --board "<name>"` checks the widget in this folder and puts it on this board at once. The same folder again changes that widget. A new folder makes a new one.
+- `vindu finish <code>` starts the script of a widget. You need it only if your board shows this line, because the script did not start by itself.
 
 No command asks a question, because an AI would answer it.
 
+**Nobody checks a widget before it is on your board.** Your AI puts it there directly, and the widget can read the data that it names, at most 20 names. To undo a change, open the menu of its tile on the board and choose Versions, then "Go back to this". Remove, in the same menu, takes the widget off the board.
+
+Each widget is a folder in `~/vindu-widgets`. The file `.vindu` in it says which widget it is. You can rename or move a folder. A copy of it makes a new widget.
+
 If the data is not on vindu yet, your AI makes a script that brings it:
 
-- With the draft, vindu copies the script to `~/vindu-scripts/<name>` and runs it there once, for at most 30 seconds, with an almost empty environment. Later runs get the same one. **What this run prints goes to vindu before you have seen it.** You see it at the preview. It is deleted when you add or discard the draft.
+- `vindu add` copies the script to `~/vindu-scripts/<name>` and runs it there once, for at most 30 seconds, with an almost empty environment. **What this run prints goes to vindu, and you have not seen it before.** When the run fails, nothing is sent and your board stays as it was.
+- After that vindu runs the script regularly. Later runs send whatever else the script prints then, without asking again. That goes on when you remove the widget. To stop all your scripts: `vindu source off script`.
 - If the data is at a service that needs a login, your AI asks you to type `vindu secret set <NAME>` in a terminal window of your own. The key stays on this machine. vindu gives it only to a script with the line `# vindu secrets: <NAME>` near its top. Your AI does not need to see the key, so never paste it into the chat. To delete it: `vindu secret remove <NAME>`.
 - No run that prints one of your stored keys is sent, neither the first one nor a later one. vindu knows a key as you stored it, not one that the script has changed or cut.
-- When you press "Add to board", vindu starts the script by itself, in about a minute, and only when it is the same file as the one that you added. From then on it runs regularly. Later runs send whatever else the script prints then, without asking again.
-- The script before it stays beside the new one as `before`. The script of another chat, or one of your own, is never replaced.
-- If you turned your scripts off, none of these commands turns them on again.
+- The script before it stays beside the new one as `before`. The script of another widget, or one of your own, is never replaced.
+- If you turned your scripts off or removed them, `vindu add` does not turn them on again, also when you let another script run since. It does not run the script even once. Only a widget whose own script is off and stays the same can still be changed, and that script does not run. Your AI should ask you. Scripts that are only off you turn on again yourself, with `vindu source on script`. One that you removed starts when your AI adds `--start-script`, which it should do only after your yes.
 
-The script runs before you have said yes to anything, with all the rights of your account. Your AI can start programs on this machine without vindu too. The button on the board decides what is on your board, and does not guard your machine.
+The script runs with all the rights of your account, and nobody has looked at it before. Your AI can start programs on this machine without vindu too, so what it may do there is decided in its own settings.
 
 ## On your board
 
@@ -106,6 +119,7 @@ The script runs before you have said yes to anything, with all the rights of you
 - **The sign-in of `gh`.** GitHub has no permission that only reads private repositories, so that sign-in could also write. The runner only reads with it.
 - **Someone with access to vindu's servers.** What you turn on is stored there, and it is not encrypted in a way that only you can open. Turn on only what you want there.
 - **A stolen release page.** The checksums lie beside the files. They find a damaged download, not a swapped one. The Mac app also has a signature. The Linux files have none.
+- **Mistakes in our guide, or somebody who changes it.** `vindu guide` prints [`SKILL.md`](SKILL.md) as it is in this repository at that moment, and your AI follows it on your machine. It has no signature. [Every version of it](https://github.com/dotnetfactory/vindu-runner/commits/main/SKILL.md) stays here to read.
 - **Mistakes we did not find.** Nobody outside vindu has reviewed this code.
 
 ## Remove it
@@ -114,7 +128,7 @@ The script runs before you have said yes to anything, with all the rights of you
 vindu uninstall
 ```
 
-This removes the program, its settings and its keys. The scripts in `~/vindu-scripts` stay, because they are yours: delete that folder too if you do not need them. What was sent stays on your board until you delete it there. Remove the machine there too, under Settings, Machines. [All the steps](https://www.vindu.day/help/remove), also for your account.
+This removes the program, its settings and its keys. The widgets in `~/vindu-widgets` and the scripts in `~/vindu-scripts` stay, because they are yours: delete these folders too if you do not need them. What was sent stays on your board until you delete it there. Remove the machine there too, under Settings, Machines. [All the steps](https://www.vindu.day/help/remove), also for your account.
 
 ## Build it yourself
 
@@ -127,6 +141,8 @@ bash scripts/build.sh
 ```
 
 The program is then in `dist/vindu`.
+
+[`SKILL.md`](SKILL.md) is written by a script: change the text in [`scripts/write-skill.ts`](scripts/write-skill.ts), or the rules for the code of a widget in [`src/guide.ts`](src/guide.ts), and run `bun scripts/write-skill.ts`. A test fails when the two do not fit. From the moment a change is on the branch `main`, `vindu guide` prints it on every machine. So it needs no new version of the runner.
 
 Questions, and mistakes that matter for security: support@vindu.day.
 

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Writes the public copy of the runner: the committed files on scripts/public-files.txt, without history. Publishes nothing.
 #   bash scripts/export-public.sh <empty folder> [<releases address>]
-# The line "releases=" below is the only place that gives the public name: it goes into install.sh and README.md. Tests give
-# another address. Works only in vindu's own repository, where this folder is runner/.
+# The line "releases=" below gives the public name to install.sh and README.md. Tests give another address. SKILL.md and what
+# reads it name the public repository themselves. Works only in vindu's own repository, where this folder is runner/.
 #
 # It stops, and writes nothing, on a file that is not on the list and on anything private in the text. What is private to us
 # must not stand in this file, which is public itself. It comes from two files of the person who runs it:
@@ -13,6 +13,7 @@
 # Each release is one new commit in the public repository. In a clone of it, also in an empty one:
 #   git --work-tree=<folder> add -A -f . && git commit -m "vindu <version>" && git reset --hard && git clean -df
 # Then `git rev-parse HEAD^{tree}` is the "public tree" that this script printed.
+# Only the page for AI programs, SKILL.md, changes between two releases: scripts/write-skill.ts says how.
 set -euo pipefail
 export LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 names=$HOME/.config/vindu/private-names.txt

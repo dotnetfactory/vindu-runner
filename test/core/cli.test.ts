@@ -901,7 +901,10 @@ test("--version and help", async () => {
   const { vindu } = setup();
   expect(await vindu(["--version"])).toEqual({ code: 0, out: `${RUNNER_VERSION}\n` });
   const help = await vindu([]);
-  for (const command of ["pair", "preview", "status", "source on", "source off", "source remove", "content on", "secret set", "secret remove", "guide", "keys", "draft", "finish", "uninstall"]) expect(help.out).toContain(`vindu ${command}`);
+  for (const command of ["pair", "preview", "status", "source on", "source off", "source remove", "content on", "secret set", "secret remove", "guide", "keys", "board", "add", "finish", "uninstall"]) expect(help.out).toContain(`\n  vindu ${command}`);
+  // What makes "use vindu to create a widget" work in every AI program
+  for (const { out } of [help, await vindu(["--help"])]) expect(out.split("\n")[1]).toBe("AI assistants: run `vindu guide` first and follow it.");
+  expect(await vindu(["skill"])).toEqual({ code: 2, out: help.out });
   expect(help.out).not.toContain("vindu run");
 });
 

@@ -49,7 +49,7 @@ export type Run = {
   secrets: Record<string, string>;
   /** What the last run that worked returned as `memory`. Stored in run.json. */
   memory: any;
-  /** Finds the stored keys in what a program of the owner printed, see state.ts. Missing in "vindu draft", which does that itself. */
+  /** Finds the stored keys in what a program of the owner printed, see state.ts. Missing in "vindu add", which does that itself. */
   hideKeys?(): ReturnType<typeof hideKeys>;
   /** One line for the local log. "vindu preview" writes none. */
   log(text: string): void;
